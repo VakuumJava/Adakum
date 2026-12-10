@@ -1,0 +1,181 @@
+"""SQLite-хранилище панели. Одно соединение на поток, WAL, запись под общей блокировкой."""
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, color TEXT,
+    created REAL, last_seen REAL);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER, csrf TEXT,
+    created REAL, last_seen REAL, ip TEXT);
+CREATE TABLE IF NOT EXISTS agents(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, token_hash TEXT UNIQUE,
+    created REAL, last_seen REAL, info TEXT, revoked INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS services(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, port INTEGER,
+    proto TEXT DEFAULT 'http', kind TEXT DEFAULT 'web', path TEXT DEFAULT '', lang TEXT DEFAULT '',
+    owner TEXT DEFAULT '', notes TEXT DEFAULT '', status TEXT DEFAULT 'todo', forcad_task TEXT DEFAULT '',
+    compose TEXT DEFAULT '', container TEXT DEFAULT '', created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS checklist(id INTEGER PRIMARY KEY, service_id INTEGER, item TEXT, vclass TEXT,
+    status TEXT DEFAULT 'todo', user TEXT DEFAULT '', note TEXT DEFAULT '', updated REAL,
+    UNIQUE(service_id, item));
+CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY, service_id INTEGER, fingerprint TEXT,
+    source TEXT, rule TEXT, vclass TEXT, severity TEXT, confidence TEXT, file TEXT, line INTEGER,
+    snippet TEXT, message TEXT, fix TEXT, autofix TEXT, autofix_diff TEXT, status TEXT DEFAULT 'new',
+    assignee TEXT DEFAULT '', note TEXT DEFAULT '', created REAL, updated REAL, seen REAL,
+    UNIQUE(service_id, fingerprint));
+CREATE TABLE IF NOT EXISTS patches(id INTEGER PRIMARY KEY, service_id INTEGER, finding_id INTEGER,
+    title TEXT, author TEXT, diff TEXT, files TEXT, status TEXT DEFAULT 'draft', result TEXT DEFAULT '',
+    created REAL, updated REAL, applied_at REAL, applied_round INTEGER, suspect TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS sources(service_id INTEGER, path TEXT, content TEXT, sha TEXT, updated REAL,
+    PRIMARY KEY(service_id, path));
+CREATE TABLE IF NOT EXISTS sla(id INTEGER PRIMARY KEY, round INTEGER, service TEXT, status INTEGER,
+    message TEXT, source TEXT, ts REAL, UNIQUE(round, service, source));
+CREATE TABLE IF NOT EXISTS health(service TEXT PRIMARY KEY, ok INTEGER, detail TEXT, latency REAL, ts REAL);
+CREATE TABLE IF NOT EXISTS attacks(id INTEGER PRIMARY KEY, signature TEXT UNIQUE, service TEXT,
+    endpoint TEXT, vclasses TEXT, rules TEXT, summary TEXT, severity TEXT, first_ts REAL, last_ts REAL,
+    count INTEGER DEFAULT 0, flags_out INTEGER DEFAULT 0, sources TEXT DEFAULT '{}', sample TEXT,
+    status TEXT DEFAULT 'new', note TEXT DEFAULT '', exploit_id INTEGER);
+CREATE TABLE IF NOT EXISTS exploits(id INTEGER PRIMARY KEY, name TEXT UNIQUE, service TEXT DEFAULT '',
+    author TEXT DEFAULT '', filename TEXT, code BLOB, sha TEXT, enabled INTEGER DEFAULT 0,
+    timeout INTEGER DEFAULT 30, notes TEXT DEFAULT '', created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS runs(exploit_id INTEGER, team_ip TEXT, round INTEGER, flags INTEGER,
+    ok INTEGER, error TEXT, duration REAL, ts REAL, PRIMARY KEY(exploit_id, team_ip, round));
+CREATE TABLE IF NOT EXISTS flags(flag TEXT PRIMARY KEY, exploit_id INTEGER, team_ip TEXT, service TEXT,
+    round INTEGER, status TEXT, msg TEXT DEFAULT '', source TEXT DEFAULT 'farm', user TEXT DEFAULT '',
+    created REAL, submitted REAL);
+CREATE INDEX IF NOT EXISTS flags_status ON flags(status);
+CREATE INDEX IF NOT EXISTS flags_created ON flags(created);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, ts REAL, user TEXT, color TEXT, text TEXT);
+CREATE INDEX IF NOT EXISTS messages_id ON messages(id);
+CREATE TABLE IF NOT EXISTS testjobs(id INTEGER PRIMARY KEY, exploit_id INTEGER, target_ip TEXT, status TEXT DEFAULT 'pending', flags INTEGER DEFAULT 0, result TEXT DEFAULT '', user TEXT, created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS game(key TEXT PRIMARY KEY, value TEXT, updated REAL);
+CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, ts REAL, user TEXT, kind TEXT, text TEXT,
+    ref TEXT DEFAULT '', level TEXT DEFAULT 'info');
+CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, ts REAL, user TEXT, service_id INTEGER, text TEXT);
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, target TEXT, kind TEXT, payload TEXT,
+    status TEXT DEFAULT 'pending', result TEXT DEFAULT '', created REAL, updated REAL, agent_id INTEGER);
+"""
+
+# Чек-листы по типу сервиса: что проверить руками и чем закрыть.
+CHECKLISTS = {
+    'web': [('SQL-инъекции', 'sqli'), ('NoSQL-инъекции', 'nosqli'), ('Обход путей / LFI', 'lfi'),
+            ('SSTI', 'ssti'), ('Внедрение команд', 'cmdi'), ('Десериализация', 'deser'),
+            ('Авторизация, сессии, JWT', 'auth'), ('IDOR / доступ к чужим данным', 'idor'),
+            ('Слабая криптография и случайные числа', 'crypto'), ('Загрузка файлов', 'upload'),
+            ('SSRF', 'ssrf'), ('XXE', 'xxe'), ('XSS (если есть бот)', 'xss'),
+            ('Гонки и бизнес-логика', 'race'), ('Секреты и пароли по умолчанию', 'secret'),
+            ('Отладка и служебные ручки', 'debug')],
+    'binary': [('Переполнение буфера на стеке', 'bof'), ('Форматная строка', 'fmt'),
+               ('Куча: UAF, double free', 'bof'), ('Целочисленные переполнения', 'bof'),
+               ('Off-by-one', 'bof'), ('Внедрение команд', 'cmdi'), ('Логика и авторизация', 'auth'),
+               ('Харденинг: PIE, NX, canary, RELRO', 'misc'), ('Случайные числа и криптография', 'crypto')],
+    'crypto': [('Слабая криптография', 'crypto'), ('Предсказуемые случайные числа', 'crypto'),
+               ('Логика авторизации', 'auth'), ('IDOR', 'idor'), ('Бизнес-логика', 'race')],
+}
+CHECKLISTS['other'] = CHECKLISTS['web']
+
+
+def now():
+    return time.time()
+
+
+class DB:
+    def __init__(self, path):
+        self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.local = threading.local()
+        self.lock = threading.RLock()
+        self.con().executescript(SCHEMA)
+
+    def con(self):
+        con = getattr(self.local, 'con', None)
+        if con is None:
+            con = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=False)
+            con.row_factory = sqlite3.Row
+            con.execute('PRAGMA journal_mode=WAL')
+            con.execute('PRAGMA synchronous=NORMAL')
+            con.execute('PRAGMA foreign_keys=OFF')
+            con.execute('PRAGMA busy_timeout=30000')
+            self.local.con = con
+        return con
+
+    class _Tx:
+        def __init__(self, db):
+            self.db = db
+
+        def __enter__(self):
+            self.db.lock.acquire()
+            self.con = self.db.con()
+            self.con.execute('BEGIN IMMEDIATE')
+            return self.con
+
+        def __exit__(self, kind, value, tb):
+            try:
+                if self.con.in_transaction:
+                    self.con.execute('ROLLBACK' if kind else 'COMMIT')
+            finally:
+                self.db.lock.release()
+            return False
+
+    def write(self):
+        return DB._Tx(self)
+
+    def all(self, sql, args=()):
+        return [dict(row) for row in self.con().execute(sql, args).fetchall()]
+
+    def one(self, sql, args=()):
+        row = self.con().execute(sql, args).fetchone()
+        return dict(row) if row else None
+
+    def value(self, sql, args=(), default=None):
+        row = self.con().execute(sql, args).fetchone()
+        return row[0] if row and row[0] is not None else default
+
+    def run(self, sql, args=()):
+        with self.write() as con:
+            cur = con.execute(sql, args)
+            return cur.lastrowid
+
+    # ---------------------------------------------------------- meta / game key-value
+
+    def meta(self, key, default=None):
+        value = self.value('SELECT value FROM meta WHERE key=?', (key,))
+        return default if value is None else value
+
+    def set_meta(self, key, value):
+        self.run('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                 (key, value))
+
+    def game(self, key, default=None):
+        value = self.value('SELECT value FROM game WHERE key=?', (key,))
+        if value is None:
+            return default
+        try:
+            return json.loads(value)
+        except ValueError:
+            return default
+
+    def set_game(self, key, value, con=None):
+        sql = ('INSERT INTO game(key, value, updated) VALUES(?, ?, ?) '
+               'ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated')
+        args = (key, json.dumps(value, ensure_ascii=False), now())
+        if con is not None:
+            con.execute(sql, args)
+        else:
+            self.run(sql, args)
+
+    # ---------------------------------------------------------- активность
+
+    def log(self, user, kind, text, ref='', level='info', con=None):
+        sql = 'INSERT INTO activity(ts, user, kind, text, ref, level) VALUES(?, ?, ?, ?, ?, ?)'
+        args = (now(), user or '', kind, text[:2000], ref, level)
+        if con is not None:
+            return con.execute(sql, args).lastrowid
+        return self.run(sql, args)
+
+    def ensure_checklist(self, service_id, kind, con):
+        for item, vclass in CHECKLISTS.get(kind or 'web', CHECKLISTS['web']):
+            con.execute('INSERT OR IGNORE INTO checklist(service_id, item, vclass, status, updated) '
+                        'VALUES(?, ?, ?, ?, ?)', (service_id, item, vclass, 'todo', now()))

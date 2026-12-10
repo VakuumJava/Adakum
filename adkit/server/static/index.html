@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>adkit · панель команды</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="loginForm" class="card login-card">
+    <div class="brand big">adkit</div>
+    <p class="muted">Панель команды Attack-Defense</p>
+    <label>Ник<input name="name" autocomplete="username" required maxlength="32"></label>
+    <label>Пароль команды<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary" type="submit">Войти</button>
+    <div id="loginError" class="error"></div>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="side">
+    <div class="brand">adkit</div>
+    <nav id="nav">
+      <a href="#/overview" data-r="overview">Обзор</a>
+      <a href="#/services" data-r="services">Сервисы</a>
+      <a href="#/findings" data-r="findings">Находки</a>
+      <a href="#/patches" data-r="patches">Патчи</a>
+      <a href="#/attacks" data-r="attacks">Атаки на нас</a>
+      <a href="#/exploits" data-r="exploits">Эксплойты</a>
+      <a href="#/flags" data-r="flags">Флаги</a>
+      <a href="#/board" data-r="board">Табло</a>
+      <a href="#/chat" data-r="chat">Чат</a>
+      <a href="#/sla" data-r="sla">SLA</a>
+      <a href="#/team" data-r="team">Команда</a>
+      <a href="#/help" data-r="help">Помощь</a>
+    </nav>
+    <div class="side-foot">
+      <div id="live" class="live">● нет связи</div>
+      <div id="me" class="me"></div>
+      <button id="logout" class="btn ghost small">Выйти</button>
+    </div>
+  </aside>
+  <main>
+    <header class="top">
+      <div id="crumbs" class="crumbs"></div>
+      <div id="round" class="round"></div>
+    </header>
+    <div id="view" class="view"></div>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>

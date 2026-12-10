@@ -1,0 +1,14 @@
+# adkit — панель команды Attack-Defense (ad.vakuum.cc). Drop-in: Caddyfile импортирует /etc/caddy/optional/*.caddy.
+ad.vakuum.cc {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+	}
+
+	reverse_proxy adkit:8080
+}

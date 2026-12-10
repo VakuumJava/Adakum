@@ -1,0 +1,13 @@
+[project]
+name = "adkit"
+version = "1.0"
+description = "Инструмент команды Attack-Defense: панель, скан, патчи, ферма эксплойтов"
+requires-python = ">=3.8"
+
+[project.scripts]
+adkit-panel = "adkit.server.main:main"
+adkit-agent = "adkit.agent.cli:main"
+adkit-farm = "adkit.agent.farm_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["adkit*"]

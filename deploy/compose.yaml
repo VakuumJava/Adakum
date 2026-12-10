@@ -1,0 +1,21 @@
+# Сеть edge — общая с Caddy: порт панели наружу не публикуется, входит только через Caddy.
+services:
+  adkit:
+    build: .
+    image: adkit:local
+    container_name: adkit
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - adkit-data:/data
+    networks: [edge]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+networks:
+  edge:
+    external: true
+    name: vakuum-space_edge
+volumes:
+  adkit-data:

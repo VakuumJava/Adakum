@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/
+data/
+.env
+deploy/.env
+*.db
+*.db-wal
+*.db-shm
+.adkit*.json
