@@ -97,7 +97,7 @@ def apply_game(db, payload, source='farm'):
     statuses = {}
     for item in state.get('team_tasks') or []:
         statuses.setdefault(str(item.get('team_id')), {})[task_names.get(str(item.get('task_id')), str(item.get('task_id')))] = {
-            'status': item.get('status'), 'message': item.get('message') or '', 'stolen': item.get('stolen'),
+            'status': item.get('status'), 'message': item.get('message') or item.get('public_message') or '', 'stolen': item.get('stolen'),
             'lost': item.get('lost'), 'score': item.get('score'), 'checks': item.get('checks'),
             'checks_passed': item.get('checks_passed')}
     round_no = int(state.get('round') or payload.get('round') or 0)
@@ -116,8 +116,10 @@ def apply_game(db, payload, source='farm'):
                 con.execute("INSERT INTO meta(key, value) VALUES('s.flag_lifetime', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                             (str(config['flag_lifetime']),))
         if round_no:
+            previous_round = db.game('round') or {}
+            progressed_at = (previous_round.get('progressed_at') or now()) if previous_round.get('round') == round_no else now()
             db.set_game('round', {'round': round_no, 'round_start': state.get('round_start') or payload.get('round_start'),
-                                  'seen': now(), 'source': source}, con)
+                                  'seen': now(), 'progressed_at': progressed_at, 'source': source}, con)
         if 'attack_data_summary' in payload:
             db.set_game('attack_data', payload['attack_data_summary'], con)
         if our and round_no:
@@ -156,14 +158,12 @@ def _suspect_patches(db, service, round_no, status):
 
 
 def our_sla(db, limit=60):
-    rows = db.all('SELECT round, service, status, message FROM sla WHERE source=? ORDER BY round DESC LIMIT ?',
-                  ('forcad', limit * 20))
-    services = {}
-    for row in rows:
-        services.setdefault(row['service'], []).append(row)
     out = []
-    for name, items in sorted(services.items()):
-        items = items[:limit]
+    # A global LIMIT silently starved histories when there were >20 services.
+    for service in db.all("SELECT DISTINCT service FROM sla WHERE source='forcad' ORDER BY service"):
+        name = service['service']
+        items = db.all('SELECT round, status, message FROM sla WHERE source=? AND service=? ORDER BY round DESC LIMIT ?',
+                       ('forcad', name, limit))
         up = sum(1 for i in items if i['status'] == 101)
         out.append({'service': name, 'current': items[0]['status'], 'message': items[0]['message'],
                     'sla': round(100.0 * up / len(items), 1) if items else None,
@@ -228,12 +228,13 @@ def upsert_findings(db, service, items, source, user):
                       f.get('autofix') or '', (f.get('autofix_diff') or '')[:200000])
             if row:
                 con.execute('UPDATE findings SET rule=?, vclass=?, severity=?, confidence=?, file=?, line=?, snippet=?, '
-                            'message=?, fix=?, autofix=?, autofix_diff=?, seen=? WHERE id=?', values + (stamp, row[0]))
+                            'message=?, fix=?, autofix=?, autofix_diff=?, seen=?, source=? WHERE id=?',
+                            values + (stamp, str(f.get('source') or source), row[0]))
             else:
                 con.execute('INSERT INTO findings(service_id, fingerprint, source, rule, vclass, severity, confidence, file, '
                             'line, snippet, message, fix, autofix, autofix_diff, created, updated, seen) '
                             'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                            (sid, fp, source) + values + (stamp, stamp, stamp))
+                            (sid, fp, str(f.get('source') or source)) + values + (stamp, stamp, stamp))
                 new += 1
         if new:
             crit = sum(1 for f in items if f.get('severity') in ('critical', 'high'))
@@ -264,20 +265,13 @@ def store_sources(db, service, files, replace):
 
 
 def make_diff(path, before, after):
-    return ''.join(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
-                                        'a/' + path, 'b/' + path, n=3))
+    from ..common.diffs import unified
+    return unified(path, before, after)
 
 
 def diff_files(diff):
-    files = []
-    for line in diff.splitlines():
-        if line.startswith('+++ '):
-            name = line[4:].split('\t')[0].strip()
-            if name.startswith('b/'):
-                name = name[2:]
-            if name != '/dev/null' and name not in files:
-                files.append(name)
-    return files
+    from ..common.diffs import parse
+    return [change['path'] for change in parse(diff)]
 
 
 def _added_line(diff):
@@ -289,47 +283,68 @@ def _added_line(diff):
 
 
 def bulk_autofix(db, service_id_, author):
-    """Один патч из всех автоисправимых находок сервиса.
-
-    Каждое исправление меняет одну строку, поэтому применяем их к сохранённому исходнику
-    по номеру строки (новая строка берётся из сохранённого diff находки). Если на одну строку
-    приходится несколько исправлений, берём первое. Возвращает (patch_id, число исправлений)."""
-    rows = db.all("SELECT file, line, autofix_diff FROM findings WHERE service_id=? AND autofix_diff != '' "
-                  "AND status IN ('new','confirmed') ORDER BY file, line", (service_id_,))
-    by_file, applied = {}, 0
+    """Merge complete validated edits against the same saved source snapshot."""
+    from ..common import diffs
+    rows = db.all("SELECT file, autofix_diff FROM findings WHERE service_id=? AND autofix_diff != '' "
+                  "AND status IN ('new','confirmed') ORDER BY file, line, id", (service_id_,))
+    originals, edits, applied = {}, {}, 0
     for row in rows:
-        new_line = _added_line(row['autofix_diff'])
-        if new_line is None:
-            continue
-        by_file.setdefault(row['file'], {}).setdefault(row['line'], new_line)
+        path = row['file']
+        if path not in originals:
+            src = db.one('SELECT content FROM sources WHERE service_id=? AND path=?', (service_id_, path))
+            if not src:
+                raise ValueError('нет сохранённого исходника: ' + path)
+            originals[path] = src['content']
+        changes = diffs.parse(row['autofix_diff'])
+        if len(changes) != 1 or changes[0]['path'] != path:
+            raise ValueError('автоисправление затрагивает неожиданный файл')
+        original = originals[path]
+        fixed = diffs.apply(changes[0], original)
+        if fixed is None:
+            raise ValueError('массовое автоисправление не удаляет файлы')
+        old_lines, new_lines = original.splitlines(True), fixed.splitlines(True)
+        operations = [tuple((i, j, tuple(new_lines[a:b])))
+                      for tag, i, j, a, b in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes()
+                      if tag != 'equal']
+        existing = edits.setdefault(path, [])
+        for operation in operations:
+            if operation in existing:
+                continue
+            i, j, _ = operation
+            for left, right, _ in existing:
+                overlap = max(i, left) < min(j, right)
+                insertion_conflict = ((i == j == left == right) or
+                                      (i == j and left < i < right) or (left == right and i < left < j))
+                if overlap or insertion_conflict:
+                    raise ValueError('конфликт автоисправлений: ' + path)
+            existing.append(operation)
+        applied += bool(operations)
     parts = []
-    for path, edits in sorted(by_file.items()):
-        src = db.one('SELECT content FROM sources WHERE service_id=? AND path=?', (service_id_, path))
-        if not src:
-            continue
-        lines = src['content'].splitlines(True)
-        changed = list(lines)
-        for line_no, new_line in edits.items():
-            if 1 <= line_no <= len(changed):
-                tail = '\n' if changed[line_no - 1].endswith('\n') else ''
-                changed[line_no - 1] = new_line + tail
-                applied += 1
-        diff = make_diff(path, ''.join(lines), ''.join(changed))
+    for path, operations in sorted(edits.items()):
+        lines = originals[path].splitlines(True)
+        for start, end, replacement in sorted(operations, reverse=True):
+            lines[start:end] = replacement
+        diff = make_diff(path, originals[path], ''.join(lines))
         if diff:
             parts.append(diff)
     if not parts:
         raise ValueError('нет автоисправимых находок с сохранённым исходником')
-    pid = create_patch(db, service_id_, 'Автоисправления (%d) всех находок сервиса' % applied, ''.join(parts), author)
+    pid = create_patch(db, service_id_, 'Автоисправления (%d) находок сервиса' % applied, ''.join(parts), author)
     return pid, applied
 
 
 def create_patch(db, service_id_, title, diff, author, finding_id=None):
-    if not diff.strip() or '+++ ' not in diff:
-        raise ValueError('пустой или некорректный diff')
+    from ..common import diffs
     files = []
-    for path in diff_files(diff):
-        row = db.one('SELECT sha FROM sources WHERE service_id=? AND path=?', (service_id_, path))
-        files.append({'path': path, 'sha_before': row['sha'] if row else ''})
+    for change in diffs.parse(diff):
+        path = change['path']
+        row = db.one('SELECT sha, content FROM sources WHERE service_id=? AND path=?', (service_id_, path))
+        if change['old'] and not row:
+            raise ValueError('сначала отправьте актуальный исходник: ' + path)
+        before = row['content'] if row else None
+        after = diffs.apply(change, before)
+        diffs.validate(path, after)
+        files.append({'path': path, 'sha_before': row['sha'] if row else '', 'exists_before': before is not None})
     pid = db.run('INSERT INTO patches(service_id, finding_id, title, author, diff, files, status, created, updated) '
                  'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
                  (service_id_, finding_id, title[:200], author, diff, json.dumps(files), 'draft', now(), now()))

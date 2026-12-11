@@ -13,13 +13,12 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 from ..common import forcad
+from ..common import process
 
 MAX_OUTPUT = 256 * 1024
 MEM_LIMIT = 512 * 1024 * 1024
@@ -43,16 +42,26 @@ def in_game_network(ip, cidrs, our_ip=''):
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    if our_ip and ip == our_ip:
+    try:
+        if our_ip and addr == ipaddress.ip_address(our_ip):
+            return False
+        networks = [ipaddress.ip_network(c, strict=False) for c in cidrs.replace(',', ' ').split()]
+        return any(addr in network for network in networks)
+    except (ValueError, AttributeError, TypeError):
         return False
-    return any(addr in ipaddress.ip_network(c.strip(), strict=False)
-               for c in cidrs.replace(',', ' ').split() if c.strip())
 
 
 def run_exploit(code, target_ip, timeout, flag_regex, attack_data=None, service='', port=None):
     """Один запуск эксплойта: (флаги, ошибка, длительность). Код — байты скрипта."""
     if not code:
         return [], 'пустой эксплойт', 0.0
+    try:
+        timeout = float(timeout)
+        if not 0 < timeout <= 120:
+            raise ValueError('таймаут должен быть от 0 до 120 секунд')
+        pattern = re.compile(flag_regex)
+    except (TypeError, ValueError, re.error) as exc:
+        return [], 'неверные параметры запуска: ' + str(exc), 0.0
     folder = tempfile.mkdtemp(prefix='adkit-run-')
     try:
         path = os.path.join(folder, 'exploit.py')
@@ -63,25 +72,16 @@ def run_exploit(code, target_ip, timeout, flag_regex, attack_data=None, service=
                'ATTACK_DATA': json.dumps(attack_data or {}), 'TARGET_SERVICE': service, 'TARGET_IP': target_ip,
                'PYTHONDONTWRITEBYTECODE': '1'}
         args = [sys.executable, '-I', '-c', LAUNCHER, path, target_ip] + ([str(port)] if port else [])
-        started = time.monotonic()
-        proc = subprocess.Popen(args, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
-        try:
-            out, err = proc.communicate(timeout=timeout)
-            error = '' if proc.returncode == 0 else 'код %s: %s' % (proc.returncode, err[-200:].decode('utf-8', 'replace'))
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, 9)
-            except OSError:
-                pass
-            out, err = proc.communicate()
-            error = 'таймаут %d с' % timeout
-        text = out[:MAX_OUTPUT].decode('utf-8', 'replace')
+        result = process.run(args, cwd=folder, env=env, timeout=timeout, max_output=MAX_OUTPUT)
+        error = ('таймаут %s с' % timeout if result.error == 'timeout' else
+                 'превышен лимит вывода' if result.error == 'output_limit' else
+                 'код %s: %s' % (result.returncode, result.stderr[-200:].decode('utf-8', 'replace')) if result.returncode else '')
+        text = result.stdout.decode('utf-8', 'replace')
         flags = []
-        for match in re.finditer(flag_regex, text):
+        for match in pattern.finditer(text):
             if match.group() not in flags:
                 flags.append(match.group())
-        return flags, error, time.monotonic() - started
+        return flags, error, result.duration
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -115,16 +115,19 @@ def run_round(panel_cfg, exploits, targets, settings, round_no, workers=16, queu
     known = state.setdefault('submitted', {})
     jobs = []
     for exploit in exploits:
-        code = base64.b64decode(exploit.get('code_b64', ''))
         for team in targets.get('teams', []):
             if not in_game_network(team['ip'], cidrs, our):
                 continue
-            jobs.append((exploit, team, code))
+            jobs.append((exploit, team))
 
     def work(job):
-        exploit, team, code = job
-        flags, error, seconds = run_exploit(code, team['ip'], exploit.get('timeout') or timeout, regex,
-                                            targets.get('attack_data'), exploit.get('service', ''))
+        exploit, team = job
+        try:
+            code = base64.b64decode(exploit.get('code_b64', ''), validate=True)
+            flags, error, seconds = run_exploit(code, team['ip'], exploit.get('timeout') or timeout, regex,
+                                                targets.get('attack_data'), exploit.get('service', ''))
+        except (OSError, ValueError, TypeError) as exc:
+            flags, error, seconds = [], 'ошибка запуска: ' + type(exc).__name__, 0.0
         return exploit, team, flags, error, seconds
 
     runs, found = [], {}

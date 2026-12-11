@@ -1,7 +1,7 @@
 /* adkit: панель защиты команды. Без сторонних библиотек; весь текст выводится через textContent. */
 (() => {
   'use strict';
-  const S = { csrf: '', user: null, es: null, toastTimer: null };
+  const S = { csrf: '', user: null, es: null, toastTimer: null, issuedToken: null, refreshSeq: 0 };
   const $ = (sel) => document.querySelector(sel);
   const SEV = { critical: 'критично', high: 'высокая', medium: 'средняя', low: 'низкая', info: 'инфо' };
   const VCLASS = {
@@ -20,13 +20,13 @@
     own: 'свой', dup: 'повтор', invalid: 'неверный', error: 'ошибка', manual: 'вручную' };
   const NAV = { overview: 'overview', services: 'services', service: 'services', findings: 'findings', finding: 'findings',
     patches: 'patches', patch: 'patches', attacks: 'attacks', attack: 'attacks', exploits: 'exploits',
-    exploit: 'exploits', flags: 'flags', board: 'board', chat: 'chat', sla: 'sla', team: 'team', help: 'help' };
+    exploit: 'exploits', flags: 'flags', board: 'board', chat: 'chat', sla: 'sla', team: 'team', help: 'help', ops: 'ops' };
   const CRUMBS = { overview: 'Обзор', services: 'Сервисы', service: 'Сервисы / карточка', findings: 'Находки',
     finding: 'Находки / карточка', patches: 'Патчи', patch: 'Патчи / патч', attacks: 'Атаки на нас',
     attack: 'Атаки / группа', exploits: 'Эксплойты', exploit: 'Эксплойты / редактор', flags: 'Флаги',
-    board: 'Табло', chat: 'Чат команды', sla: 'SLA', team: 'Команда', help: 'Помощь' };
+    board: 'Табло', chat: 'Чат команды', sla: 'SLA', team: 'Команда', help: 'Помощь', ops: 'Диагностика' };
   const VIEWS = { overview, services, service, findings, finding, patches, patch, attacks, attack,
-    exploits, exploit, flags, board, chat, sla, team, help };
+    exploits, exploit, flags, board, chat, sla, team, help, ops };
 
   // ------------------------------------------------------------ DOM
   function el(tag, attrs, ...kids) {
@@ -35,6 +35,10 @@
       if (v === null || v === undefined || v === false) continue;
       if (k === 'class') node.className = v;
       else if (k === 'text') node.textContent = String(v);
+      else if (k === 'style') {
+        // CSSOM properties work with style-src 'self'; inline attributes do not.
+        for (const [property, value] of Object.entries(v)) node.style.setProperty(property, value);
+      }
       else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
       else if (k === 'value') node.value = v;
       else node.setAttribute(k, v === true ? '' : String(v));
@@ -71,7 +75,7 @@
   }
   function slaBar(p) {
     if (p === null || p === undefined) return el('span', { class: 'muted', text: '—' });
-    return el('div', { class: 'row' }, el('div', { class: 'sla-bar', style: 'width:120px' }, el('span', { style: 'width:' + p + '%' })),
+    return el('div', { class: 'row' }, el('div', { class: 'sla-bar', style: { width: '120px' } }, el('span', { style: { width: Math.max(0, Math.min(100, Number(p))) + '%' } })),
       el('span', { class: 'mono', text: p + '%' }));
   }
   function renderDiff(text) {
@@ -87,7 +91,8 @@
   function table(head, rows, onRow) {
     return el('div', { class: 'table-wrap' }, el('table', {},
       el('thead', {}, el('tr', {}, head.map((h) => el('th', { text: h })))),
-      el('tbody', {}, rows.map((cells, i) => el('tr', onRow ? { class: 'click', onclick: () => onRow(i) } : {},
+      el('tbody', {}, rows.map((cells, i) => el('tr', onRow ? { class: 'click', tabindex: '0', onclick: () => onRow(i),
+        onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onRow(i); } } } : {},
         cells.map((c) => el('td', {}, c)))))));
   }
 
@@ -96,7 +101,9 @@
     const opts = { method, headers: { Accept: 'application/json' }, credentials: 'same-origin' };
     if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
     if (method !== 'GET') opts.headers['X-CSRF'] = S.csrf;
-    const res = await fetch(path, opts);
+    let res;
+    try { res = await fetch(path, opts); }
+    catch (_) { throw new Error('Нет связи с панелью. Проверьте подключение и повторите.'); }
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
     if (res.status === 401 && path !== '/api/login') { showLogin(); throw new Error('нужен вход'); }
@@ -110,6 +117,8 @@
 
   // ------------------------------------------------------------ вход и поток
   function showLogin() {
+    S.user = null;
+    S.issuedToken = null;
     if (S.es) { S.es.close(); S.es = null; }
     $('#app').classList.add('hidden');
     $('#login').classList.remove('hidden');
@@ -146,7 +155,7 @@
         services: ['services', 'checklist', 'health', 'sources'], service: ['checklist', 'findings', 'patches', 'attacks', 'notes', 'sources'],
         findings: ['findings'], patches: ['patches'], attacks: ['attacks'], exploits: ['exploits', 'testjobs'], exploit: ['testjobs', 'exploits'], flags: ['flags'],
         board: ['game'], team: ['settings', 'activity', 'notes', 'agents'], sla: ['game', 'sla'] };
-      if ((names[current] || []).includes(msg.kind)) refresh();
+      if ((names[current] || []).includes(msg.kind)) refresh(true);
     };
   }
   function setLive(on) {
@@ -161,10 +170,13 @@
     if (link && !link.querySelector('.badge')) link.append(el('span', { class: 'badge', text: '●' }));
   }
   async function updateRound() {
+    if (!S.user) return;
     try {
       const o = await GET('/api/game');
       const r = o.round || {};
-      $('#round').textContent = r.round ? 'раунд ' + r.round + (r.seen ? ' · ' + ago(r.seen) : '') : 'игра не начата';
+      const stale = r.seen && Date.now() / 1000 - r.seen > Math.max(45, Number((o.config || {}).round_time || 30) * 2);
+      $('#round').textContent = r.round > 0 ? 'Раунд ' + r.round + ' · ' + (stale ? 'данные устарели' : ago(r.seen)) : 'Ожидаем данные игры';
+      $('#round').classList.toggle('st-warn', Boolean(stale));
     } catch (_) { /* тихо */ }
   }
 
@@ -176,6 +188,7 @@
     return { name, id, query: new URLSearchParams(query || '') };
   }
   function route() {
+    if (!S.user) return;
     const { name } = parseHash();
     for (const a of document.querySelectorAll('#nav a')) a.classList.toggle('on', a.dataset.r === NAV[name]);
     if (name === 'chat') {
@@ -183,47 +196,94 @@
       if (badge) badge.remove();
     }
     refresh();
+    if (window.matchMedia('(max-width: 860px)').matches) setNavigation(false);
   }
-  async function refresh() {
+  async function refresh(background = false) {
+    if (background && $('#view form[data-dirty="true"]')) return;
+    if (background && document.activeElement && document.activeElement.closest('#view') && document.activeElement.matches('input, textarea, select')) return;
+    const seq = ++S.refreshSeq, hash = location.hash;
     const r = parseHash();
     const view = VIEWS[r.name] || overview;
+    $('#view').setAttribute('aria-busy', 'true');
+    if (!background && !$('#view').children.length) $('#view').append(el('p', { role: 'status', text: 'Загружаем данные…' }));
     try {
       const node = await view(r);
-      if (parseHash().name !== r.name || parseHash().id !== r.id) return;
+      if (seq !== S.refreshSeq || location.hash !== hash) return;
+      if (background && $('#view form[data-dirty="true"]')) return;
+      if (background && document.activeElement && document.activeElement.closest('#view') && document.activeElement.matches('input, textarea, select')) return;
       $('#view').replaceChildren(node);
     } catch (err) {
-      if (err.message !== 'нужен вход') $('#view').replaceChildren(el('div', { class: 'empty', text: 'Ошибка: ' + err.message }));
+      if (seq === S.refreshSeq && location.hash === hash && err.message !== 'нужен вход' &&
+          !(background && $('#view form[data-dirty="true"]'))) {
+        $('#view').replaceChildren(el('div', { class: 'empty', role: 'alert' },
+          el('p', { text: err.message }), el('button', { class: 'btn', text: 'Повторить', onclick: () => refresh() }),
+          el('a', { class: 'btn ghost', href: '#/' + r.name, text: 'Сбросить фильтры' })));
+      }
+    } finally {
+      if (seq === S.refreshSeq) $('#view').setAttribute('aria-busy', 'false');
     }
-    $('#crumbs').textContent = (CRUMBS[r.name] || r.name) + (r.id ? ' #' + r.id : '');
+    $('#crumbs').textContent = r.id ? (CRUMBS[r.name] || r.name) + ' #' + r.id : '';
     updateRound();
   }
   window.addEventListener('hashchange', route);
+  for (const event of ['input', 'change']) $('#view').addEventListener(event, (ev) => {
+    const form = ev.target.closest('form');
+    if (form) form.dataset.dirty = 'true';
+  });
+  function setNavigation(open) {
+    $('#app').classList.toggle('nav-collapsed', !open);
+    $('#menuToggle').setAttribute('aria-expanded', String(open));
+  }
+  $('#menuToggle').addEventListener('click', () => setNavigation($('#app').classList.contains('nav-collapsed')));
+  setNavigation(!window.matchMedia('(max-width: 860px)').matches);
+  window.matchMedia('(max-width: 860px)').addEventListener('change', (ev) => setNavigation(!ev.matches));
+  setInterval(updateRound, 15000);
+  setInterval(() => { if (S.user && ['sla', 'ops'].includes(parseHash().name)) refresh(true); }, 15000);
+
+  function healthCell(h) {
+    if (!h) return el('span', { class: 'muted', text: 'нет проверки' });
+    const stale = Date.now() / 1000 - h.ts > 60;
+    return el('div', {}, el('span', { class: stale ? 'st-warn' : h.ok ? 'st-ok' : 'st-bad',
+      text: stale ? 'устарело' : h.ok ? 'доступен' : 'сбой' }),
+      el('div', { class: 'small muted', text: h.latency + ' мс · ' + ago(h.ts), title: h.detail }));
+  }
+  function roundHistory(history) {
+    return el('div', { class: 'round-history', 'aria-label': 'История проверок' }, (history || []).slice(-12).map((h) =>
+      el('span', { class: 'round-cell status-' + h.status, title: 'Раунд ' + h.round + ': ' + (STATUS[h.status] || 'нет данных'),
+        'aria-label': 'Раунд ' + h.round + ': ' + (STATUS[h.status] || 'нет данных'),
+        text: h.status === 101 ? '·' : '!' })));
+  }
 
   // ------------------------------------------------------------ обзор
   async function overview() {
     const o = await GET('/api/overview');
     const services = o.services || [];
     const up = services.filter((s) => s.sla && s.sla.current === 101).length;
+    const checked = services.filter((s) => s.sla && s.sla.current > 0).length;
     const down = services.filter((s) => s.sla && s.sla.current && s.sla.current !== 101).length;
     const crit = services.reduce((n, s) => n + (s.findings || 0), 0);
     const stat = (label, value, cls) => el('div', { class: 'card' },
       el('div', { class: 'stat ' + (cls || ''), text: String(value) }), el('div', { class: 'stat-label', text: label }));
-    const svc = table(['Сервис', 'Статус', 'SLA', 'Находки', 'Атаки 30м', 'Патчи'], services.map((s) => [
-      el('b', { text: s.name }), statusCell(s.sla && s.sla.current), slaBar(s.sla && s.sla.sla),
-      el('span', { class: s.findings ? 'st-bad' : '', text: String(s.findings || 0) }),
-      el('span', { class: s.attacks ? 'st-warn' : '', text: String(s.attacks || 0) }), String(s.patches || 0)]),
+    const svc = table(['Сервис', 'Чекер', 'Локально', 'SLA', 'Последние раунды', 'Находки'], services.map((s) => [
+      el('div', {}, el('b', { text: s.name }), el('div', { class: 'small muted', text: s.port ? 'порт ' + s.port : 'порт не задан' })),
+      statusCell(s.sla && s.sla.current), healthCell(s.health), slaBar(s.sla && s.sla.sla),
+      roundHistory(s.sla && s.sla.history),
+      el('span', { class: s.findings ? 'st-bad' : '', text: String(s.findings || 0) })]),
       (i) => { location.hash = '#/service/' + services[i].id; });
     const attacks = (o.attacks || []);
     return el('div', { class: 'grid' },
-      el('div', {}, el('h1', { text: 'Обзор' }), el('div', { class: 'muted', text: 'Состояние сервисов и атак в реальном времени' })),
-      el('div', { class: 'grid g3' },
-        stat('Сервисов UP', up + ' / ' + services.length, 'st-ok'),
-        stat('Лежат сейчас', down, down ? 'st-bad' : ''),
-        stat('Критичных находок', crit, crit ? 'st-bad' : ''),
+      el('div', {}, el('h1', { text: 'Обзор' }), el('div', { class: 'muted', text: 'Состояние нашей команды и история проверок' })),
+      el('div', { class: 'session-strip' },
+        el('span', { text: o.settings.our_name || 'Команда ещё не настроена' }),
+        el('span', { class: 'muted', text: 'Агенты на связи: ' + (o.agents || []).filter((a) => o.now - a.last_seen < 60).length + ' / ' + (o.agents || []).length }),
+        el('a', { href: '#/ops', text: 'Диагностика подключения' })),
+      el('div', { class: 'grid overview-metrics' },
+        stat('Сервисов UP', checked ? up + ' / ' + services.length : '—', checked ? 'st-ok' : ''),
+        stat('Сбоев по чекеру', checked ? down : '—', down ? 'st-bad' : ''),
+        stat('Важных находок', crit, crit ? 'st-bad' : ''),
         stat('Атак в ленте', attacks.length, attacks.length ? 'st-warn' : '')),
-      el('div', { class: 'grid g2' },
-        el('div', { class: 'card' }, el('h2', { text: 'Сервисы' }), services.length ? svc : el('div', { class: 'empty', text: 'Сервисов нет' })),
-        el('div', { class: 'card' }, el('h2', { text: 'Лента событий' }), feed(o.activity || []))),
+      el('div', { class: 'card' }, el('h2', { text: 'Сервисы' }), services.length ? svc : el('div', { class: 'empty', text: 'Добавьте сервис или отправьте первый скан агента.' })),
+      el('div', { class: 'card' }, el('h2', { text: 'Последние изменения' }), feed((o.activity || []).slice(0, 8))),
       el('div', { class: 'card' }, el('h2', { text: 'Последние атаки на нас' }),
         attacks.length ? table(['Важность', 'Что', 'Классы', 'Повторов', 'Когда'], attacks.map((a) => [
           sev(a.severity), a.summary || a.endpoint, a.vclasses, String(a.count), el('span', { class: 'muted', text: ago(a.last_ts) })]),
@@ -263,6 +323,35 @@
     try { const r = await POST('/api/services', { name, kind }); location.hash = '#/service/' + r.id; }
     catch (e) { toast(e.message, true); }
   }
+  function serviceSettings(s) {
+    const inputs = {};
+    const fields = [['port', 'Порт на машине агента', 'number'], ['path', 'Каталог исходников', 'text'],
+      ['owner', 'Ответственный', 'text'], ['forcad_task', 'Имя сервиса в ForcAD', 'text'],
+      ['container', 'Контейнер для перезапуска', 'text']];
+    const error = el('div', { class: 'error', role: 'alert' });
+    const save = el('button', { class: 'btn primary', type: 'submit', text: 'Сохранить настройки' });
+    const form = el('form', {}, el('div', { class: 'grid g2' }, fields.map(([key, label, type]) => {
+      const input = el('input', { type, value: s[key] == null ? '' : s[key], min: type === 'number' ? '1' : null,
+        max: type === 'number' ? '65535' : null, autocomplete: 'off' });
+      inputs[key] = input;
+      return el('label', {}, label, input);
+    })));
+    const proto = el('select', {}, ['http', 'tcp'].map((value) => el('option', { value, selected: s.proto === value, text: value.toUpperCase() })));
+    form.append(el('label', {}, 'Проверка доступности', proto),
+      el('p', { class: 'small muted', text: 'Путь относится к машине агента. Указанный контейнер перезапускается после применения и отката патча.' }), error, save);
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      error.textContent = '';
+      save.disabled = true;
+      save.textContent = 'Сохраняем…';
+      const body = { proto: proto.value };
+      for (const [key, input] of Object.entries(inputs)) body[key] = input.value.trim();
+      try { await PATCHM('/api/services/' + s.id, body); toast('Настройки сохранены'); await refresh(); }
+      catch (err) { error.textContent = err.message; }
+      finally { save.disabled = false; save.textContent = 'Сохранить настройки'; }
+    });
+    return el('details', { class: 'card service-settings' }, el('summary', { text: 'Настройки сервиса' }), form);
+  }
   async function service(r) {
     const s = await GET('/api/services/' + r.id);
     const checklist = el('div', { class: 'checklist' }, (s.checklist || []).map((c) => el('div', { class: 'check ' + c.status },
@@ -271,7 +360,7 @@
         Object.entries(CHECK).map(([k, v]) => el('option', { value: k, selected: k === c.status, text: v }))))));
     const fixable = (s.findings || []).filter((f) => f.has_fix && ['new', 'confirmed'].includes(f.status)).length;
     const findings = el('div', {},
-      fixable ? el('div', { class: 'row', style: 'margin-bottom:10px' },
+      fixable ? el('div', { class: 'row', style: { 'margin-bottom': '12px' } },
         el('button', { class: 'btn primary small', onclick: () => autofixAll(s.id), text: 'Патч из всех автоисправлений (' + fixable + ')' }),
         el('span', { class: 'muted small', text: 'соберёт один патч на проверку' })) : null,
       table(['Важность', 'Правило', 'Место', 'Статус', ''], (s.findings || []).slice(0, 300).map((f) => [
@@ -285,11 +374,11 @@
       '#' + p.id, p.title, PATCH[p.status] || p.status, el('span', { class: 'st-warn', text: p.suspect || '' }), p.author]),
       (i) => { location.hash = '#/patch/' + s.patches[i].id; });
     const notes = el('div', {}, el('textarea', { id: 'noteText', placeholder: 'Что нашли, что сделали, что проверить' }),
-      el('button', { class: 'btn small', style: 'margin-top:8px', onclick: () => addNote(s.id), text: 'Добавить заметку' }),
-      el('div', { class: 'feed', style: 'margin-top:10px' }, (s.notes || []).map((n) => el('div', { class: 'feed-item' },
+      el('button', { class: 'btn small', style: { 'margin-top': '8px' }, onclick: () => addNote(s.id), text: 'Добавить заметку' }),
+      el('div', { class: 'feed', style: { 'margin-top': '12px' } }, (s.notes || []).map((n) => el('div', { class: 'feed-item' },
         el('div', { class: 'feed-time', text: clock(n.ts) }), el('div', {}, el('div', { text: n.text }), el('div', { class: 'feed-who', text: n.user }))))));
     const sla = s.sla ? el('div', {}, el('div', { class: 'row' }, statusCell(s.sla.current), el('span', { class: 'muted', text: s.sla.message || '' })),
-      el('div', { style: 'margin-top:10px' }, slaBar(s.sla.sla))) : el('div', { class: 'muted', text: 'SLA ещё не получен (нужна связь с ForcAD)' });
+      el('div', { style: { 'margin-top': '12px' } }, slaBar(s.sla.sla))) : el('div', { class: 'muted', text: 'SLA ещё не получен (нужна связь с ForcAD)' });
     const info = el('dl', { class: 'kv' },
       el('dt', { text: 'Тип' }), el('dd', { text: s.kind }),
       el('dt', { text: 'Порт / протокол' }), el('dd', { text: (s.port || '—') + ' · ' + s.proto }),
@@ -313,6 +402,7 @@
           el('button', { class: 'btn small danger', onclick: () => delService(s.id), text: 'Удалить' }))),
       el('div', { class: 'grid g2' }, el('div', { class: 'card' }, el('h2', { text: 'Состояние' }), sla),
         el('div', { class: 'card' }, el('h2', { text: 'Сведения' }), info)),
+      serviceSettings(s),
       el('div', { class: 'card' }, tabBar, body));
   }
   async function setCheck(id, status) {
@@ -355,7 +445,7 @@
     const status = el('select', { class: 'status', onchange: (ev) => setFinding(f.id, { status: ev.target.value }) },
       Object.entries(FINDING).map(([k, v]) => el('option', { value: k, selected: k === f.status, text: v })));
     const assignee = el('input', { id: 'findAssignee', value: f.assignee || '' });
-    const note = el('textarea', { id: 'findNote', style: 'min-height:70px' });
+    const note = el('textarea', { id: 'findNote', style: { 'min-height': '70px' } });
     note.value = f.note || '';
     return el('div', { class: 'grid' },
       el('div', { class: 'row spread' }, el('div', {}, el('h1', { text: f.rule }),
@@ -428,9 +518,9 @@
   async function attack(r) {
     const a = await GET('/api/attacks/' + r.id);
     const s = a.sample || {};
-    const reqs = (s.requests || []).map((q) => el('div', { class: 'card', style: 'margin-bottom:10px' },
+    const reqs = (s.requests || []).map((q) => el('div', { class: 'card', style: { 'margin-bottom': '12px' } },
       el('div', { class: 'mono', text: (q.method || '') + ' ' + (q.path || '') }),
-      el('pre', { style: 'margin-top:8px', text: (q.body || '').slice(0, 4000) || '(без тела)' })));
+      el('pre', { style: { 'margin-top': '8px' }, text: (q.body || '').slice(0, 4000) || '(без тела)' })));
     const raw = s.proto === 'tcp' ? el('pre', { text: s.client_excerpt || '' }) : null;
     const sources = Object.entries(a.sources || {}).sort((x, y) => y[1] - x[1]).slice(0, 20);
     return el('div', { class: 'grid' },
@@ -449,7 +539,7 @@
             el('div', { class: 'feed-time', text: String(n) }), el('div', { class: 'mono', text: ip })))) : el('div', { class: 'muted', text: '—' }))),
       el('div', { class: 'card' }, el('h2', { text: 'Образец запроса' }), reqs.length ? reqs : (raw || el('div', { class: 'muted', text: 'нет данных' }))),
       el('div', { class: 'card' }, el('h2', { text: 'Действия' }), el('div', { class: 'row' },
-        el('select', { onchange: (ev) => setAttack(a.id, { status: ev.target.value }), style: 'width:auto' },
+        el('select', { onchange: (ev) => setAttack(a.id, { status: ev.target.value }), style: { width: 'auto' } },
           Object.entries(ATTACK).map(([k, v]) => el('option', { value: k, selected: k === a.status, text: v }))),
         el('button', { class: 'btn primary small', onclick: () => attackExploit(a.id), text: 'Сделать эксплойт-повтор' }),
         a.exploit_id ? el('a', { class: 'btn small', href: '#/exploit/' + a.exploit_id, text: 'открыть эксплойт' }) : null)));
@@ -484,9 +574,9 @@
     const timeout = el('input', { type: 'number', value: e.timeout, min: 3, max: 120 });
     const enabled = el('input', { type: 'checkbox' });
     enabled.checked = !!e.enabled;
-    const notes = el('textarea', { style: 'min-height:50px' });
+    const notes = el('textarea', { style: { 'min-height': '50px' } });
     notes.value = e.notes || '';
-    const code = el('textarea', { style: 'min-height:320px' });
+    const code = el('textarea', { style: { 'min-height': '320px' } });
     code.value = e.code || '';
     const save = async (turnOn) => {
       try {
@@ -502,10 +592,10 @@
       el('span', { class: x.ok ? 'st-ok' : 'st-bad', text: x.ok ? 'ок' : (x.error || 'ошибка').slice(0, 60) }),
       (x.duration || 0).toFixed(1) + ' с'])) : el('div', { class: 'muted', text: 'запусков ещё не было' });
     const tests = isNew ? [] : await GET('/api/exploits/' + e.id + '/tests');
-    const testIp = el('input', { placeholder: 'IP цели из игровой подсети', style: 'width:220px' });
+    const testIp = el('input', { placeholder: 'IP цели из игровой подсети', style: { width: '220px' } });
     const testBox = el('div', { class: 'card' }, el('h2', { text: 'Пробный прогон (одна цель)' }),
       el('div', { class: 'muted small', text: 'Ферма выполнит эксплойт один раз по этому IP и покажет, что он нашёл. Не включает его в раунд.' }),
-      el('div', { class: 'row', style: 'margin:8px 0' }, testIp,
+      el('div', { class: 'row', style: { margin: '8px 0' } }, testIp,
         el('button', { class: 'btn small', onclick: async () => {
           try { await POST('/api/exploits/' + e.id + '/test', { target_ip: testIp.value.trim() }); toast('Поставлено в очередь фермы'); refresh(); }
           catch (err) { toast(err.message, true); }
@@ -553,12 +643,12 @@
   async function flags() {
     const data = await GET('/api/flags');
     const st = data.stats.by_status || {};
-    const manual = el('textarea', { placeholder: 'Вставьте флаги (любой текст, флаги выберутся по формату)', style: 'min-height:70px' });
+    const manual = el('textarea', { placeholder: 'Вставьте флаги (любой текст, флаги выберутся по формату)', style: { 'min-height': '70px' } });
     return el('div', { class: 'grid' },
       el('div', {}, el('h1', { text: 'Флаги' }), el('div', { class: 'muted', text: 'Очередь и статусы сдачи. Ферма сдаёт флаги на табло и обновляет статусы.' })),
       el('div', { class: 'row' }, Object.entries(FLAG).map(([k, v]) => el('span', { class: 'pill', text: v + ': ' + (st[k] || 0) }))),
       el('div', { class: 'card' }, el('h2', { text: 'Поставить флаги в очередь вручную' }), manual,
-        el('button', { class: 'btn primary small', style: 'margin-top:8px', onclick: async () => {
+        el('button', { class: 'btn primary small', style: { 'margin-top': '8px' }, onclick: async () => {
           try { const r = await POST('/api/flags', { flags: manual.value }); toast('В очередь: ' + r.queued); refresh(); }
           catch (e) { toast(e.message, true); }
         }, text: 'В очередь' })),
@@ -631,7 +721,7 @@
   }
   function messageNode(msg) {
     return el('div', { class: 'msg', 'data-id': msg.id },
-      el('span', { class: 'msg-who', style: 'color:' + (msg.color || '#7d8da3'), text: msg.user || '—' }),
+      el('span', { class: 'msg-who', style: { color: msg.color || 'var(--muted)' }, text: msg.user || '—' }),
       el('span', { class: 'msg-time', text: clock(msg.ts) }),
       el('span', { class: 'msg-text' }, renderMessageText(msg.text)));
   }
@@ -672,17 +762,132 @@
   }
 
   // ------------------------------------------------------------ SLA
-  async function sla() {
-    const rows = await GET('/api/sla');
+  function queryLink(name, query, changes = {}) {
+    const params = new URLSearchParams(query);
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === '' || value === null || value === undefined) params.delete(key);
+      else params.set(key, value);
+    }
+    return '#/' + name + (params.size ? '?' + params.toString() : '');
+  }
+  function applyFilters(name, query, changes) {
+    const next = queryLink(name, query, changes);
+    if (location.hash === next) refresh();
+    else location.hash = next;
+  }
+  function labeledSelect(label, values, selected) {
+    const input = el('select', {}, values.map(([value, text]) => el('option', { value, text, selected: String(value) === String(selected) })));
+    return { input, label: el('label', {}, label, input) };
+  }
+  function freshnessNote(f) {
+    const text = { ok: 'Снимок игры актуален', missing: 'Нет данных игры', stale: 'Данные ForcAD устарели',
+      stalled: 'Номер раунда не меняется — проверьте, не приостановлена ли игра' };
+    return el('div', { class: 'data-note' + (f.state === 'ok' ? '' : ' st-warn'), role: 'status' },
+      el('span', { text: text[f.state] || 'Нет данных игры' }),
+      f.seen ? el('span', { class: 'muted', text: 'Получено ' + ago(f.seen) }) : null,
+      el('a', { href: '#/ops', text: 'Проверить подключение' }));
+  }
+  async function sla(r) {
+    const q = new URLSearchParams();
+    for (const key of ['window', 'end', 'service']) if (r.query.get(key)) q.set(key, r.query.get(key));
+    const report = await GET('/api/sla/report?' + q);
+    const service = labeledSelect('Сервис', [['', 'Все сервисы'], ...report.service_names.map(s => [s, s])], report.selected_service);
+    const windowSize = labeledSelect('Окно', [...new Set([30, 60, 100, 300, report.window])].sort((a, b) => a - b).map(n => [n, n + ' раундов']), report.window);
+    const end = el('input', { type: 'number', min: '1', max: report.latest || '1', value: r.query.get('end') || '', placeholder: 'Текущий раунд' });
+    const form = el('form', { class: 'filter-bar', onsubmit: ev => {
+      ev.preventDefault(); applyFilters('sla', r.query, { service: service.input.value, window: windowSize.input.value, end: end.value, inspect: null });
+    } }, service.label, windowSize.label, el('label', {}, 'До раунда', end),
+      el('button', { class: 'btn primary', type: 'submit', text: 'Показать' }),
+      el('a', { class: 'btn ghost', href: '#/sla', text: 'Сбросить' }));
+    const records = report.services;
+    const incidents = records.flatMap(s => s.incidents.map(i => ({ ...i, service: s.service }))).sort((a, b) => b.last_round - a.last_round);
+    const reasons = { recovered: 'UP в следующем раунде', gap: 'Пропуск наблюдений', unknown: 'Нет вердикта сервиса', window: 'До границы окна' };
+    const summary = table(['Сервис', 'Последний', 'Доступность', 'Покрытие', 'Сбои', 'Нет вердикта'], records.map(s => [
+      el('a', { href: queryLink('sla', r.query, { service: s.service, inspect: null }), text: s.service }), statusCell(s.current),
+      s.availability === null ? '—' : s.availability + '%', s.coverage === null ? '—' : s.coverage + '%',
+      String([102, 103, 104].reduce((n, code) => n + s.counts[code], 0)),
+      el('span', { text: String(s.missing + s.unknown), title: 'Пропуски: ' + s.missing + '; неопределённые ответы: ' + s.unknown })]));
+    const inspect = Number(r.query.get('inspect'));
+    const selected = records.length === 1 && records[0].history.find(h => h.round === inspect);
+    const strips = records.map(s => {
+      const byRound = new Map(s.history.map(h => [h.round, h]));
+      const first = Math.max(report.start, report.end - 29);
+      const rounds = Array.from({ length: Math.max(0, report.end - first + 1) }, (_, i) => first + i);
+      return el('div', { class: 'sla-strip' }, el('b', { text: s.service }),
+        el('div', { class: 'sla-scroll', tabindex: '0', 'aria-label': 'Раунды сервиса ' + s.service },
+          el('div', { class: 'sla-rounds' }, rounds.map(n => {
+            const h = byRound.get(n), code = h && h.status;
+            const name = STATUS[code] || 'нет вердикта';
+            return el('button', { type: 'button', class: 'sla-round status-' + (code || 'missing'),
+              title: 'Раунд ' + n + ': ' + name, 'aria-label': s.service + ', раунд ' + n + ': ' + name,
+              'aria-pressed': s.service === report.selected_service && n === inspect ? 'true' : 'false',
+              text: code === 101 ? '✓' : [102, 103, 104].includes(code) ? '!' : '—',
+              onclick: () => applyFilters('sla', r.query, { service: s.service, inspect: n, end: report.end }) });
+          }))), el('span', { class: 'small muted', text: first + '–' + report.end }));
+    });
     return el('div', { class: 'grid' },
-      el('div', {}, el('h1', { text: 'SLA' }), el('div', { class: 'muted', text: 'Доля раундов, в которых сервис был UP, и история статусов' })),
-      rows.length ? el('div', { class: 'grid g2' }, rows.map((s) => el('div', { class: 'card' },
-        el('div', { class: 'row spread' }, el('b', { text: s.service }), statusCell(s.current)),
-        el('div', { style: 'margin:10px 0' }, slaBar(s.sla)),
-        el('div', { class: 'row' }, s.history.slice(-30).map((h) => el('span', {
-          class: 'dot ' + (h.status === 101 ? 'up' : h.status === 104 ? 'down' : h.status === 102 ? 'corrupt' : 'warn'),
-          title: 'раунд ' + h.round + ': ' + (STATUS[h.status] || h.status) + (h.message ? ' · ' + h.message : '') })))))) :
-        el('div', { class: 'empty', text: 'Данных SLA пока нет. Они приходят из ForcAD через фермовый агент.' }));
+      el('div', { class: 'row spread' }, el('div', {}, el('h1', { text: 'SLA и сбои' }),
+        el('p', { class: 'muted', text: 'Наблюдения нашей команды по раундам' })),
+        el('a', { class: 'btn', href: '/api/sla/export.csv?' + q, download: 'adkit-sla.csv', text: 'Скачать CSV' })),
+      freshnessNote(report.freshness), form,
+      el('div', { class: 'row spread' }, el('span', { class: 'mono', text: report.expected ? 'Раунды ' + report.start + '–' + report.end : 'Нет раундов' }),
+        r.query.get('end') ? el('a', { href: queryLink('sla', r.query, { end: null, inspect: null }), text: 'К текущему раунду' }) : el('span', { class: 'muted', text: 'Обновляется автоматически' })),
+      records.length ? summary : el('div', { class: 'empty', text: 'Нет сервисов. Добавьте сервис и подключите защитный агент к ForcAD.' }),
+      el('details', { class: 'metric-help' }, el('summary', { text: 'Как считаются показатели' }),
+        el('p', { text: 'Доступность — доля UP среди вердиктов UP, DOWN, MUMBLE и CORRUPT. Покрытие — доля раундов окна с одним из этих вердиктов. Пропуски и CHECK_FAILED не считаются подтверждённым сбоем или успешной проверкой.' }),
+        el('p', { text: 'Интервалы сбоев объединяют соседние раунды. Пропуск разрывает интервал и не означает восстановление. Раунды не измеряют точное время простоя.' })),
+      report.expected && records.length ? el('section', { class: 'card' }, el('h2', { text: 'Последние 30 раундов окна' }),
+        el('p', { class: 'small muted', text: 'Выберите раунд: ✓ UP · ! сбой · — нет вердикта' }), ...strips,
+        inspect && records.length === 1 ? el('div', { class: 'round-detail', role: 'status' },
+          el('b', { text: records[0].service + ' · раунд ' + inspect }),
+          el('p', { text: selected ? (STATUS[selected.status] || 'Нет вердикта') + ': ' + (selected.message || 'Без сообщения') : 'Наблюдение отсутствует' })) : null) : null,
+      el('section', { class: 'card' }, el('h2', { text: 'Интервалы сбоев' }),
+        incidents.length ? table(['Сервис', 'Раунды', 'Вердикты', 'Граница интервала'], incidents.slice(0, 100).map(i => [
+          i.service, i.first_round + '–' + i.last_round + (i.left_boundary ? ' · с границы окна' : ''),
+          i.statuses.map(code => STATUS[code]).join(', '), reasons[i.end_reason] + (i.recovery_round ? ' #' + i.recovery_round : '')])) :
+          el('div', { class: 'empty', text: 'В выбранном окне подтверждённых сбоев нет. Проверьте также покрытие наблюдениями.' }),
+        incidents.length > 100 ? el('p', { class: 'muted', text: 'Показаны 100 из ' + incidents.length + ' интервалов. Уменьшите окно или выберите сервис.' }) : null));
+  }
+
+  // ------------------------------------------------------------ диагностика и журнал защиты
+  const JOURNAL_KINDS = { sla: 'SLA', patch: 'Патчи', service: 'Сервисы', settings: 'Настройки', agent: 'Агенты',
+    login: 'Входы', finding: 'Находки', note: 'Заметки', checklist: 'Чек-листы' };
+  async function ops(r) {
+    const journalTab = r.query.get('tab') === 'journal';
+    const tabs = el('nav', { class: 'ops-tabs', 'aria-label': 'Разделы диагностики' },
+      el('a', { href: '#/ops', class: !journalTab ? 'selected' : '', 'aria-current': !journalTab ? 'page' : null, text: 'Подключение' }),
+      el('a', { href: '#/ops?tab=journal', class: journalTab ? 'selected' : '', 'aria-current': journalTab ? 'page' : null, text: 'Журнал защиты' }));
+    const head = el('div', {}, el('h1', { text: 'Диагностика' }), el('p', { class: 'muted', text: 'Свежесть данных и состояние защитного контура' }));
+    if (journalTab) {
+      const q = new URLSearchParams();
+      for (const key of ['before', 'level', 'kind', 'q']) if (r.query.get(key)) q.set(key, r.query.get(key));
+      const report = await GET('/api/journal?' + q);
+      const kind = labeledSelect('События', [['', 'Все события'], ...report.kinds.map(k => [k, JOURNAL_KINDS[k] || k])], r.query.get('kind') || '');
+      const level = labeledSelect('Важность', [['', 'Любая'], ['alert', 'Проблемы'], ['warn', 'Внимание'], ['ok', 'Восстановления'], ['info', 'Информация']], r.query.get('level') || '');
+      const search = el('input', { value: r.query.get('q') || '', type: 'search', maxlength: '120', placeholder: 'Текст события' });
+      const form = el('form', { class: 'filter-bar', onsubmit: ev => {
+        ev.preventDefault(); applyFilters('ops', r.query, { kind: kind.input.value, level: level.input.value, q: search.value, before: null });
+      } }, kind.label, level.label, el('label', {}, 'Поиск', search), el('button', { class: 'btn primary', type: 'submit', text: 'Найти' }),
+        el('a', { class: 'btn ghost', href: '#/ops?tab=journal', text: 'Сбросить' }));
+      return el('div', { class: 'grid' }, head, tabs, form,
+        report.items.length ? table(['Когда', 'Событие', 'Автор'], report.items.map(item => [
+          el('span', { class: 'mono', text: new Date(item.ts * 1000).toLocaleString('ru-RU') }),
+          el('div', {}, el('span', { class: 'small ' + (item.level === 'alert' ? 'st-bad' : item.level === 'ok' ? 'st-ok' : 'muted'),
+            text: JOURNAL_KINDS[item.kind] || item.kind }), el('div', { text: item.text })), item.user || 'система'])) :
+          el('div', { class: 'empty', text: 'Событий по этим условиям нет.' }),
+        el('div', { class: 'row spread' }, el('a', { class: 'btn ghost', href: queryLink('ops', r.query, { before: null }), text: 'К новым событиям' }),
+          report.next_before ? el('a', { class: 'btn', href: queryLink('ops', r.query, { before: report.next_before }), text: 'Более ранние' }) : el('span', { class: 'muted', text: 'Конец журнала' })));
+    }
+    const report = await GET('/api/diagnostics');
+    return el('div', { class: 'grid' }, head, tabs,
+      el('div', { class: 'row spread' }, el('span', { class: report.warnings ? 'st-warn' : 'st-ok',
+        text: report.warnings ? 'Требуют внимания: ' + report.warnings : 'Проверки подключения пройдены' }),
+        el('a', { class: 'btn', href: '/api/diagnostics/export.json', download: 'adkit-diagnostics.json', text: 'Скачать диагностику' })),
+      el('p', { class: 'muted small', text: 'Снимок ' + clock(report.generated_at) + '. Это диагностика наблюдения, а не гарантия исправности сервиса.' }),
+      el('section', { class: 'diagnostic-list', 'aria-label': 'Результаты диагностики' }, report.checks.map(c =>
+        el('div', { class: 'diagnostic-row' }, el('span', { class: c.state === 'ok' ? 'st-ok' : 'st-warn', text: c.state === 'ok' ? 'OK' : 'Внимание' }),
+          el('div', {}, el('a', { href: c.href, text: c.title }), el('p', { class: 'muted', text: c.detail }))))),
+      el('p', { class: 'muted small', text: 'В выгрузке — результаты этих проверок, имена и время связи агентов, состояния доставки патчей. Пароли, токены, исходники и содержимое заданий не включаются.' }));
   }
 
   // ------------------------------------------------------------ помощь (README на сайте)
@@ -792,17 +997,26 @@
     const kindSel = el('select', { id: 'agentKind' }, el('option', { value: 'vulnbox', text: 'вулнбокс (патчи, скан, атаки)' }),
       el('option', { value: 'farm', text: 'опрос ForcAD (SLA)' }));
     const agentName = el('input', { id: 'agentName', placeholder: 'например, vulnbox-1' });
-    const tokenOut = el('pre', { id: 'agentToken', class: 'hidden' });
+    const tokenText = el('textarea', { id: 'agentToken', readonly: true, rows: '3', 'aria-label': 'Выданный токен агента' });
+    tokenText.value = S.issuedToken ? S.issuedToken.token : '';
+    const tokenOut = el('div', { class: S.issuedToken ? 'token-result' : 'hidden' },
+      el('p', { text: S.issuedToken ? 'Токен для ' + S.issuedToken.name + '. Сохраните его: после перезагрузки страницы он исчезнет.' : '' }), tokenText,
+      el('button', { class: 'btn small', type: 'button', text: 'Скопировать токен', onclick: async () => {
+        try { await navigator.clipboard.writeText(tokenText.value); toast('Токен скопирован'); }
+        catch (_) { tokenText.focus(); tokenText.select(); toast('Нажмите Ctrl+C для копирования'); }
+      } }),
+      el('button', { class: 'btn ghost small', type: 'button', text: 'Скрыть', onclick: () => { S.issuedToken = null; refresh(); } }));
     const issue = el('div', { class: 'card' }, el('h2', { text: 'Выдать токен агента' }),
       el('div', { class: 'muted small', text: 'Токен показывается один раз. Положите его в ~/.adkit.json на машине агента.' }),
       el('label', {}, 'Имя агента', agentName), el('label', {}, 'Тип', kindSel),
-      el('button', { class: 'btn primary small', onclick: async () => {
+      el('button', { class: 'btn primary small', onclick: async (ev) => {
+        ev.currentTarget.disabled = true;
         try {
           const r = await POST('/api/agents', { name: agentName.value || 'agent', kind: kindSel.value });
-          tokenOut.textContent = r.token + '\n\n' + r.note;
-          tokenOut.classList.remove('hidden');
-          refresh();
+          S.issuedToken = { token: r.token, name: agentName.value || 'agent' };
+          await refresh();
         } catch (e) { toast(e.message, true); }
+        finally { if (ev.target.isConnected) ev.target.disabled = false; }
       }, text: 'Выдать' }), tokenOut);
     const pass = el('div', { class: 'card' }, el('h2', { text: 'Смена пароля' }),
       el('label', {}, 'Старый пароль', el('input', { id: 'pwOld', type: 'password' })),
@@ -836,6 +1050,7 @@
   });
   $('#logout').addEventListener('click', async () => {
     try { await api('POST', '/api/logout', {}); } catch (_) { /* уже вышли */ }
+    S.issuedToken = null;
     showLogin();
   });
   start();

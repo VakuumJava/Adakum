@@ -10,3 +10,5 @@ deploy/.env
 *.db-wal
 *.db-shm
 .adkit*.json
+.lab/
+.uimix/evidence/

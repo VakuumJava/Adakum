@@ -1,0 +1,289 @@
+{
+ "$schema": "uimixes-design-brief-1",
+ "created": "2026-12-11T15:44:22+00:00",
+ "updated": "2026-12-11T15:44:31+00:00",
+ "answers": {
+  "job": "Existing adkit defensive dashboard and a local ForcAD training lab for a beginner CTF team",
+  "surface": "dashboard",
+  "stack": "vanilla HTML/CSS",
+  "copy": "short factual labels only, no marketing sentences",
+  "screens": "Overview freshness; service configuration; reliable agent token issuance; local lab status and guide",
+  "elements": [
+   "tables and rows",
+   "forms and fields",
+   "cards and list items",
+   "navigation (rail, breadcrumb, pagination)",
+   "status marks (badge, chip, avatar)",
+   "buttons and their states"
+  ],
+  "data": "Service, checker status, local health, response time, rounds, last update, patch state, owner, lab status",
+  "detail": "close to production — real storage, validation, roles",
+  "mood": "technical and precise — instruments, tables, monospace",
+  "style.edges": "soft",
+  "style.depth": "tonal",
+  "style.order": "strict",
+  "style.voice": "quiet",
+  "style.reference": "technical",
+  "modes": "dark only — one surface, no light counterpart",
+  "theme": "Preserve existing adkit navy surfaces, teal actions and semantic status colours",
+  "locale": [
+   "Russian only — no translation layer"
+  ],
+  "fonts": "Preserve system UI and monospace fonts with Cyrillic support",
+  "nav": "Preserve sidebar, collapse on phones, existing twelve destinations",
+  "density": "regular (44px rows)",
+  "states": [
+   "hover / focus / active",
+   "loading",
+   "empty",
+   "error / validation",
+   "disabled",
+   "offline / stale"
+  ],
+  "a11y": "WCAG 2.2 AA (default)",
+  "seo": "no — behind auth or internal",
+  "motion3d": "no, CSS motion only",
+  "references": "S4DFarm and DestructiveFarm user references; existing adkit UI",
+  "constraints": "Preserve established brand and stack; user permits autonomous artistic choices; local lab, localhost published ports; no automated exploitation improvements",
+  "style": "dark-mode"
+ },
+ "skipped": [],
+ "notes": [],
+ "questions": [
+  "job",
+  "surface",
+  "stack",
+  "copy",
+  "screens",
+  "elements",
+  "data",
+  "detail",
+  "mood",
+  "style.edges",
+  "style.depth",
+  "style.order",
+  "style.voice",
+  "style.reference",
+  "style",
+  "modes",
+  "theme",
+  "locale",
+  "fonts",
+  "nav",
+  "density",
+  "states",
+  "a11y",
+  "seo",
+  "motion3d",
+  "references",
+  "constraints"
+ ],
+ "log": [
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "job",
+   "value": "Existing adkit defensive dashboard and a local ForcAD training lab for a beginner CTF team",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "surface",
+   "value": "dashboard",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "stack",
+   "value": "vanilla HTML/CSS",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "copy",
+   "value": "short factual labels only, no marketing sentences",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "screens",
+   "value": "Overview freshness; service configuration; reliable agent token issuance; local lab status and guide",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "elements",
+   "value": [
+    "tables and rows",
+    "forms and fields",
+    "cards and list items",
+    "navigation (rail, breadcrumb, pagination)",
+    "status marks (badge, chip, avatar)",
+    "buttons and their states"
+   ],
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "data",
+   "value": "Service, checker status, local health, response time, rounds, last update, patch state, owner, lab status",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "detail",
+   "value": "close to production — real storage, validation, roles",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "mood",
+   "value": "technical and precise — instruments, tables, monospace",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "style.edges",
+   "value": "soft",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "style.depth",
+   "value": "tonal",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "style.order",
+   "value": "strict",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "style.voice",
+   "value": "quiet",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "style.reference",
+   "value": "technical",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "modes",
+   "value": "dark only — one surface, no light counterpart",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "theme",
+   "value": "Preserve existing adkit navy surfaces, teal actions and semantic status colours",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "locale",
+   "value": [
+    "Russian only — no translation layer"
+   ],
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "fonts",
+   "value": "Preserve system UI and monospace fonts with Cyrillic support",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "nav",
+   "value": "Preserve sidebar, collapse on phones, existing twelve destinations",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "density",
+   "value": "regular (44px rows)",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "states",
+   "value": [
+    "hover / focus / active",
+    "loading",
+    "empty",
+    "error / validation",
+    "disabled",
+    "offline / stale"
+   ],
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "a11y",
+   "value": "WCAG 2.2 AA (default)",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "seo",
+   "value": "no — behind auth or internal",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "motion3d",
+   "value": "no, CSS motion only",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "references",
+   "value": "S4DFarm and DestructiveFarm user references; existing adkit UI",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:22+00:00",
+   "id": "constraints",
+   "value": "Preserve established brand and stack; user permits autonomous artistic choices; local lab, localhost published ports; no automated exploitation improvements",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T15:44:31+00:00",
+   "id": "style",
+   "value": "dark-mode",
+   "by": "agent"
+  }
+ ],
+ "provenance": {
+  "job": "agent",
+  "surface": "agent",
+  "stack": "agent",
+  "copy": "agent",
+  "screens": "agent",
+  "elements": "agent",
+  "data": "agent",
+  "detail": "agent",
+  "mood": "agent",
+  "style.edges": "agent",
+  "style.depth": "agent",
+  "style.order": "agent",
+  "style.voice": "agent",
+  "style.reference": "agent",
+  "modes": "agent",
+  "theme": "agent",
+  "locale": "agent",
+  "fonts": "agent",
+  "nav": "agent",
+  "density": "agent",
+  "states": "agent",
+  "a11y": "agent",
+  "seo": "agent",
+  "motion3d": "agent",
+  "references": "agent",
+  "constraints": "agent"
+ }
+}

@@ -1,0 +1,89 @@
+rules:
+  - id: python-request-sql
+    languages: [python]
+    mode: taint
+    message: Request-derived text reaches the SQL query. Use a constant query and bound parameters.
+    severity: ERROR
+    metadata: {vclass: sqli}
+    pattern-sources:
+      - pattern: request.args.get(...)
+      - pattern: request.args[...]
+      - pattern: request.form.get(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.execute($QUERY, ...)
+          - focus-metavariable: $QUERY
+  - id: python-unsafe-yaml
+    languages: [python]
+    message: Untrusted YAML must use safe_load rather than an unrestricted loader.
+    severity: ERROR
+    metadata: {vclass: deser}
+    pattern-either:
+      - pattern: yaml.load($DATA)
+      - pattern: yaml.load($DATA, Loader=yaml.Loader)
+      - pattern: yaml.load($DATA, Loader=yaml.UnsafeLoader)
+  - id: python-debug-enabled
+    languages: [python]
+    message: Debug mode is enabled in the application entry point.
+    severity: WARNING
+    metadata: {vclass: debug}
+    pattern: $APP.run(..., debug=True, ...)
+  - id: python-pickle-input
+    languages: [python]
+    message: Review the trust boundary of pickle deserialization.
+    severity: WARNING
+    metadata: {vclass: deser}
+    pattern: pickle.loads(...)
+  - id: javascript-request-command
+    languages: [javascript, typescript]
+    mode: taint
+    message: Request-derived text reaches shell execution. Use an argument vector and validate input.
+    severity: ERROR
+    metadata: {vclass: cmdi}
+    pattern-sources:
+      - pattern: $REQ.query.$KEY
+      - pattern: $REQ.body.$KEY
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: exec($CMD, ...)
+              - pattern: child_process.exec($CMD, ...)
+          - focus-metavariable: $CMD
+  - id: javascript-tls-disabled
+    languages: [javascript, typescript]
+    message: TLS certificate verification is disabled.
+    severity: WARNING
+    metadata: {vclass: crypto}
+    pattern: '{..., rejectUnauthorized: false, ...}'
+  - id: php-request-unserialize
+    languages: [php]
+    message: Request data must not be deserialized into PHP objects.
+    severity: ERROR
+    metadata: {vclass: deser}
+    pattern-either:
+      - pattern: unserialize($_GET[$KEY])
+      - pattern: unserialize($_POST[$KEY])
+  - id: php-request-echo
+    languages: [php]
+    message: Escape request data for the output context.
+    severity: WARNING
+    metadata: {vclass: xss}
+    pattern-either:
+      - pattern: echo $_GET[$KEY];
+      - pattern: echo $_POST[$KEY];
+  - id: c-unbounded-gets
+    languages: [c, cpp]
+    message: gets has no input bound. Replace it with a bounded reader and review newline handling.
+    severity: ERROR
+    metadata: {vclass: bof}
+    pattern: gets(...)
+  - id: c-variable-format
+    languages: [c, cpp]
+    message: A variable is used as the entire printf format string.
+    severity: ERROR
+    metadata: {vclass: fmt}
+    patterns:
+      - pattern: printf($FORMAT)
+      - metavariable-regex:
+          metavariable: $FORMAT
+          regex: ^[a-zA-Z_][a-zA-Z0-9_]*$

@@ -1,0 +1,22 @@
+[
+  {
+    "path": ".uimix/evidence/overview.html",
+    "findings": [
+      {
+        "severity": "warn",
+        "rule": "font-size-sprawl",
+        "detail": "7 distinct font-size values (comfortable 6)"
+      },
+      {
+        "severity": "warn",
+        "rule": "box-shadow-sprawl",
+        "detail": "5 distinct box-shadow values (comfortable 3)"
+      },
+      {
+        "severity": "warn",
+        "rule": "spacing-sprawl",
+        "detail": "11 distinct spacing value values (comfortable 9)"
+      }
+    ]
+  }
+]

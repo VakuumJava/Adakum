@@ -1,0 +1,227 @@
+{
+  "recorded_utc": "2026-12-11T17:49:56.312770+00:00",
+  "scope": "Local synthetic fixtures and the owned ForcAD training environment; not a scanner accuracy or farm superiority benchmark",
+  "unit_tests": {
+    "passed": 137,
+    "seconds": 24.446,
+    "command": "python3 -m unittest discover -s tests"
+  },
+  "integration": {
+    "time": 1797011326.3915377,
+    "runs": [
+      {
+        "tool": "builtin",
+        "status": "completed",
+        "findings": 5
+      },
+      {
+        "tool": "bandit",
+        "status": "completed",
+        "findings": 2,
+        "files": 7,
+        "duration": 0.251,
+        "exit_code": 1,
+        "rejected": 0,
+        "errors": 0,
+        "version": null
+      },
+      {
+        "tool": "semgrep",
+        "status": "completed",
+        "findings": 7,
+        "files": 7,
+        "duration": 4.275,
+        "exit_code": 0,
+        "rejected": 0,
+        "errors": 0,
+        "version": "1.189.0"
+      },
+      {
+        "tool": "gitleaks",
+        "status": "completed",
+        "findings": 1,
+        "files": 7,
+        "duration": 0.756,
+        "exit_code": 1,
+        "rejected": 0,
+        "errors": 0,
+        "version": null
+      }
+    ],
+    "versions": [
+      {
+        "tool": "bandit",
+        "status": "ready",
+        "version": [
+          "bandit 1.9.4",
+          "  python version = 3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]"
+        ]
+      },
+      {
+        "tool": "semgrep",
+        "status": "ready",
+        "version": [
+          "1.189.0"
+        ]
+      },
+      {
+        "tool": "gitleaks",
+        "status": "ready",
+        "version": [
+          "8.30.1"
+        ]
+      },
+      {
+        "tool": "trivy",
+        "status": "missing",
+        "version": null
+      },
+      {
+        "tool": "pip-audit",
+        "status": "missing",
+        "version": null
+      },
+      {
+        "tool": "codeql",
+        "status": "missing",
+        "version": null
+      },
+      {
+        "tool": "nmap",
+        "status": "ready",
+        "version": [
+          "Nmap version 7.80 ( https://nmap.org )",
+          "Platform: x86_64-pc-linux-gnu"
+        ]
+      }
+    ],
+    "safe_pairs_clean": true,
+    "secret_redacted": true,
+    "fixtures": 7,
+    "probe": {
+      "tool": "nmap",
+      "status": "completed",
+      "target": "127.0.0.1",
+      "requested_ports": [
+        18101
+      ],
+      "duration": 11.611,
+      "ports": [
+        {
+          "port": 18101,
+          "protocol": "tcp",
+          "state": "open",
+          "service": {
+            "name": "http",
+            "product": "nginx",
+            "version": "1.28.3",
+            "method": "probed",
+            "conf": "10"
+          }
+        }
+      ]
+    },
+    "automatic_rollback": {
+      "patch_id": 5,
+      "status": "failed",
+      "manifest": "rolled_back",
+      "restored": true
+    }
+  },
+  "forcad": {
+    "started": 1797010941.8292367,
+    "forcad_revision": "31d43ce2cf310e92dce4fe3ed9ef22ad4da6cbe9",
+    "checks": [
+      {
+        "name": "all_services_up",
+        "passed": true,
+        "at": 1797010941.876418
+      },
+      {
+        "name": "real_sla_ingestion",
+        "passed": true,
+        "at": 1797010941.894817
+      },
+      {
+        "name": "patch_applied_to_real_file",
+        "passed": true,
+        "at": 1797010959.3841546
+      },
+      {
+        "name": "backup_restored",
+        "passed": true,
+        "at": 1797010975.473402
+      },
+      {
+        "name": "fault_unavailable",
+        "passed": true,
+        "at": 1797011004.2602797
+      },
+      {
+        "name": "fault_degraded",
+        "passed": true,
+        "at": 1797011106.4184742
+      },
+      {
+        "name": "fault_corrupt",
+        "passed": true,
+        "at": 1797011227.5039546
+      },
+      {
+        "name": "recovery",
+        "passed": true,
+        "at": 1797011286.0337203
+      }
+    ],
+    "finished": 1797011293.1183205
+  },
+  "deployment": {
+    "panel": "source hashes match workspace",
+    "agent": "source hashes match workspace"
+  },
+  "running_containers": 16,
+  "alpha_verdicts": [
+    101,
+    101,
+    101
+  ],
+  "source_files_sha256": {
+    "__init__.py": "14c2631250e678d140ad6c136a7c7037f5ecd176a97dadf40482f0426ab412e2",
+    "__main__.py": "f310f87b965e138a194c2bab2e1546c8c167637cc4774c06beafed0bf3a73d18",
+    "server/routes.py": "59c2dac0ccc4fadc3d500818fb6115e87e6b8d445ae8742fa1a48f284b1e6181",
+    "server/routes_attack.py": "d86dc973457051fb96b7fdd3ccd3d8f8984e87ba0e968e46d84229d58eaf5f33",
+    "server/app.py": "e31442f9026b2b615fc2dd89e7bccaea441bb70382cacb9fcf1749120e63d0e5",
+    "server/main.py": "4310655d590e195bc22ce7667b5fdbe931dc32478563a06af487b41ffec69834",
+    "server/__init__.py": "14c2631250e678d140ad6c136a7c7037f5ecd176a97dadf40482f0426ab412e2",
+    "server/observability.py": "4ca837e796b652dd26f40c9f583e5e4fc8e54a48d301882b70a0cc63d5080413",
+    "server/__main__.py": "36e70ceed9f0882d2eef941474510be2a8b7e5e7edf6752b4002be8db2ee7461",
+    "server/db.py": "afa4072d3965099e5c4ef47705d308317b36b01f4c84588b67f083e3c617141b",
+    "server/auth.py": "b463e478a402e2ba02945e7dcfc8b89f38fa4eb713220894792a14dc6d0cba49",
+    "server/logic.py": "9ce196b6648d6357a3fe084eba32cb64ebb9179740fb7b4e77ba6ac65c69ae7e",
+    "server/static/app.js": "877aa1b854f98b0493a8865b057f8a4ac3f0e487cdf1e655c33aca1df2e5731b",
+    "server/static/index.html": "7bf9a6f2a6f58cec43c46fc735424f0b2b25b3e706955357d802f571addc8923",
+    "server/static/style.css": "a5ba14aac968356a76159614f97fcb9765051a996a13eecc50be3be357cc1592",
+    "common/panel.py": "10f8b6ded5278ed4f43cb7393780ab36ecd6ddff1e15812a1f765a97a04cc229",
+    "common/process.py": "a2cf7d7d6fa6357f08e670790f5581ff6116759614283a7920e903056980119c",
+    "common/diffs.py": "bcd4f8f72d35575e5f7805a7fb1a91848eae5646b2dc59de7de79cb282dc2c74",
+    "common/__init__.py": "14c2631250e678d140ad6c136a7c7037f5ecd176a97dadf40482f0426ab412e2",
+    "common/forcad.py": "51b013393c81836f91f0937588b01bca666356832ba4379882b699e1ff709a7c",
+    "farm/__init__.py": "14c2631250e678d140ad6c136a7c7037f5ecd176a97dadf40482f0426ab412e2",
+    "agent/cli.py": "b5533cec1dc1a71ab052357747af92d1a84c0cec8f7176e928d6b113b727f921",
+    "agent/traffic.py": "c9abbd7a7b1402a99486185678c4417a773afb6fb71d3c6e6684e6b82ce816a1",
+    "agent/rules.py": "39bf8cc805719ddd0dbb2877b139eb9c3b9d9c00d1d4eca1fdeaa8802e1067f2",
+    "agent/farm.py": "0da7c151807f711c79eae576c2d12df16dda3fd45dc458bca7188dad6e3bcd38",
+    "agent/farm_cli.py": "f29909b99dbc1c78887169f138e019d4911c17c44a30f73bf0f498036d9e0902",
+    "agent/patching.py": "66e238446adb31b238f8054ba1f8b318a8775b15f2e828ba691c550987cca754",
+    "agent/codeql.py": "b84072c81c6c133c0b63c78378fbb59cbade289a326c8838f3c65ad00bf1c690",
+    "agent/scanner.py": "bfc2f1b4113bc4ea1af19f9326a0e0ad3c7da343da4591702d834ace3faed5ef",
+    "agent/autofix.py": "241b594fc59594e601fab7b511fa9008ae8b525fec3c4a435186c22d95d5b99e",
+    "agent/probe.py": "f758ac88f62f220ce2abd8a335ce422c495f34cb7ebae1a0de6ece02d173acd6",
+    "agent/__init__.py": "14c2631250e678d140ad6c136a7c7037f5ecd176a97dadf40482f0426ab412e2",
+    "agent/tooling.py": "b650a158cb258a4d616a3a84b0dd9f96a81bed50b542c1bb4ddc21f04d83f1f0",
+    "agent/nginxguard.py": "2344dd8855503b59150af212538a35bb098a8f2357c052e29135dabb3438b07e",
+    "agent/__main__.py": "d885d0e8102942fd19b97d2b3c58aca39b7c6945d20cb20e706a7bdc7c39efba",
+    "agent/supervisor.py": "15987ebc0414a0795ab8008cf739ffe819a7cf70df7084aaad4e9c4d34fda847",
+    "agent/tool_rules/security.yml": "dd188ba4e22957eacf5ef86c022894fb3c1559bf123acc30e569792011b69341"
+  }
+}

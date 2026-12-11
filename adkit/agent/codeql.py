@@ -7,8 +7,9 @@ CodeQL во время игры обычно нет (нужен интернет
 import json
 import os
 import shutil
-import subprocess
 import tempfile
+
+from ..common import process
 
 # Язык проекта → идентификатор языка CodeQL и его suite по безопасности.
 LANGS = {
@@ -47,27 +48,35 @@ def _primary_language(root):
     return max(counts, key=counts.get) if counts else None
 
 
-def analyze(root, language=None, timeout=1800, workdir=None):
+def analyze(root, language=None, timeout=1800, workdir=None, allow_build=False):
     """Запустить CodeQL и вернуть находки adkit (или []). Бросает RuntimeError при ошибке инструмента."""
     if not available():
         raise RuntimeError('codeql не установлен (скачайте CodeQL CLI и добавьте в PATH)')
     language = language or _primary_language(root)
     if not language:
         return []
+    if not allow_build and language not in ('python', 'javascript', 'ruby', 'cpp', 'csharp', 'java'):
+        raise RuntimeError('для этого языка CodeQL требуется явное --allow-codeql-build')
     tmp = workdir or tempfile.mkdtemp(prefix='adkit-codeql-')
     db = os.path.join(tmp, 'db')
     sarif = os.path.join(tmp, 'out.sarif')
     try:
         create = ['codeql', 'database', 'create', db, '--language=' + language, '--source-root=' + root, '--overwrite']
-        r = subprocess.run(create, capture_output=True, text=True, timeout=timeout)
-        if r.returncode != 0:
-            raise RuntimeError('codeql database create: ' + (r.stderr or r.stdout)[-500:])
+        if not allow_build and language in ('cpp', 'csharp', 'java'):
+            create.append('--build-mode=none')
+        r = process.run(create, timeout=timeout)
+        if r.error or r.returncode != 0:
+            raise RuntimeError('codeql database create: ' + (r.error or str(r.returncode)))
         analyze_cmd = ['codeql', 'database', 'analyze', db, SUITE % language, '--format=sarifv2.1.0',
                        '--output=' + sarif, '--rerun']
-        r = subprocess.run(analyze_cmd, capture_output=True, text=True, timeout=timeout)
-        if r.returncode != 0:
-            raise RuntimeError('codeql database analyze: ' + (r.stderr or r.stdout)[-500:])
-        return parse_sarif(sarif)
+        r = process.run(analyze_cmd, timeout=timeout)
+        if r.error or r.returncode != 0:
+            raise RuntimeError('codeql database analyze: ' + (r.error or str(r.returncode)))
+        from . import tooling
+        found, rejected = tooling.sarif(tooling.read_json(sarif), root)
+        if rejected:
+            raise RuntimeError('CodeQL: отклонено находок с неверным форматом или путём: %d' % rejected)
+        return found
     finally:
         if workdir is None:
             shutil.rmtree(tmp, ignore_errors=True)

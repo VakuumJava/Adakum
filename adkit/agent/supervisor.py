@@ -26,8 +26,11 @@ def check_service(port, proto='http', host='127.0.0.1', timeout=3.0):
                 sock.sendall(b'GET / HTTP/1.0\r\nHost: %s\r\n\r\n' % host.encode())
                 sock.settimeout(timeout)
                 data = sock.recv(64)
-                ok = data.startswith(b'HTTP/')
-                detail = data.split(b'\r\n', 1)[0].decode('latin-1', 'replace') if ok else 'нет HTTP-ответа'
+                first = data.split(b'\r\n', 1)[0]
+                parts = first.split()
+                valid = len(parts) >= 2 and parts[0].startswith(b'HTTP/') and parts[1].isdigit()
+                ok = valid and 200 <= int(parts[1]) < 400
+                detail = first.decode('latin-1', 'replace') if valid else 'нет HTTP-ответа'
             else:
                 ok, detail = True, 'порт открыт'
     except OSError as exc:
@@ -69,15 +72,18 @@ def sync_loop(panel, interval, stop):
                 import json
                 payload = json.loads(task.get('payload') or '{}')
                 panel.post('/agent/tasks/%d' % task['id'], {'status': 'running'})
-                if task['kind'] == 'apply_patch':
-                    status, text = cli.apply_patch(payload)
-                elif task['kind'] == 'revert_patch':
-                    status, text = cli.revert_patch(payload)
-                else:
-                    status, text = 'failed', 'неизвестная задача'
+                try:
+                    if task['kind'] == 'apply_patch':
+                        status, text = cli.apply_patch(payload)
+                    elif task['kind'] == 'revert_patch':
+                        status, text = cli.revert_patch(payload)
+                    else:
+                        status, text = 'failed', 'неизвестная задача'
+                except Exception as exc:
+                    status, text = 'failed', '%s: %s' % (type(exc).__name__, exc)
                 panel.post('/agent/tasks/%d' % task['id'], {'status': status, 'result': text})
                 _log('задача #%d %s: %s' % (task['id'], task['kind'], status))
-        except P.PanelError as exc:
+        except Exception as exc:
             _log('патчи: %s' % exc)
         stop.wait(interval)
 
@@ -135,16 +141,28 @@ def capture_loop(panel, iface, ports, rotate, stop, workdir=None):
             proc.kill()
 
 
+def _guard_loop(target, args, stop):
+    """Keep independent defensive monitoring loops alive after an unexpected error."""
+    while not stop.is_set():
+        try:
+            target(*args)
+        except Exception as exc:
+            _log('%s: %s: %s; повтор через 5 с' % (target.__name__, type(exc).__name__, exc))
+        if stop.wait(5):
+            break
+
+
 def run(forcad_url=None, iface=None, ports=(), rotate=30, sync_interval=15, health_interval=20, game_interval=20):
     panel = P.Panel()
     panel.post('/agent/hello', {'role': 'supervisor', 'host': os.uname().nodename})
     stop = threading.Event()
-    threads = [threading.Thread(target=sync_loop, args=(panel, sync_interval, stop), daemon=True),
-               threading.Thread(target=health_loop, args=(panel, health_interval, stop), daemon=True)]
+    loops = [(sync_loop, (panel, sync_interval, stop)), (health_loop, (panel, health_interval, stop))]
     if forcad_url:
-        threads.append(threading.Thread(target=game_loop, args=(panel, forcad_url, game_interval, stop), daemon=True))
+        loops.append((game_loop, (panel, forcad_url, game_interval, stop)))
     if iface:
-        threads.append(threading.Thread(target=capture_loop, args=(panel, iface, ports, rotate, stop), daemon=True))
+        loops.append((capture_loop, (panel, iface, ports, rotate, stop)))
+    threads = [threading.Thread(target=_guard_loop, args=(target, args, stop), daemon=True)
+               for target, args in loops]
     for t in threads:
         t.start()
     _log('супервизор запущен: петель %d (патчи, здоровье%s%s). Ctrl+C — стоп.'

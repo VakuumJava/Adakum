@@ -1,0 +1,24 @@
+[
+  {
+    "path": "adkit/server/static/index.html",
+    "findings": [],
+    "score": {
+      "value": 0,
+      "grade": "crafted",
+      "rules": 0,
+      "clusters": [],
+      "hint": "nothing fires"
+    }
+  },
+  {
+    "path": "adkit/server/static/style.css",
+    "findings": [],
+    "score": {
+      "value": 0,
+      "grade": "crafted",
+      "rules": 0,
+      "clusters": [],
+      "hint": "nothing fires"
+    }
+  }
+]

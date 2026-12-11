@@ -11,3 +11,6 @@ adkit-farm = "adkit.agent.farm_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["adkit*"]
+
+[tool.setuptools.package-data]
+"adkit.agent" = ["tool_rules/*.yml"]

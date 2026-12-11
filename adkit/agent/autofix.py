@@ -1,11 +1,11 @@
-"""Механические исправления: меняют только строку находки и не трогают остальной файл.
+"""Механические исправления с полным diff, включая необходимый импорт shlex.
 
 Каждое преобразование принимает (строки файла, индекс строки, полный текст) и возвращает
 новый текст строки или None, если исправление не уверено. Исправленная строка больше не
 срабатывает на то же правило (проверяется тестами). Бизнес-логику не переписываем:
 SQL-параметризацию делает отдельный модуль, здесь её нет.
 """
-import difflib
+import ast
 import re
 
 from . import rules as R
@@ -46,10 +46,13 @@ def py_shell_quote(line, lines, idx, text):
     if not m or not re.search(r'os\.system|os\.popen|shell\s*=\s*True', line):
         return None
     body = m.group(3)
-    names = re.findall(r'\{([A-Za-z_][\w.]{0,60})\}', body)
-    if not names:
+    if re.search(r"['\"]", body):
         return None
-    new_body = re.sub(r'\{([A-Za-z_][\w.]{0,60})\}', r'{shlex.quote(\1)}', body)
+    names = re.findall(r'\{([A-Za-z_][\w.]{0,60})\}', body)
+    remainder = re.sub(r'\{([A-Za-z_][\w.]{0,60})\}', '', body)
+    if not names or '{' in remainder or '}' in remainder:
+        return None
+    new_body = re.sub(r'\{([A-Za-z_][\w.]{0,60})\}', r'{shlex.quote(str(\1))}', body)
     new = line[:m.start()] + 'f' + m.group(2) + new_body + m.group(2) + line[m.end():]
     return new
 
@@ -149,6 +152,8 @@ _RULE_FIX = {r[0]: r[7] for r in R.RULES}
 
 def _apply(text, idx, transform):
     lines = text.split('\n')
+    if not 0 <= idx < len(lines):
+        return None
     new = transform(lines[idx], lines, idx, text)
     if new is None or new == lines[idx]:
         return None
@@ -179,10 +184,42 @@ def autofix(root, finding, text=None):
     after = _apply(text, finding['line'] - 1, TRANSFORMS[name])
     if after is None:
         return None
+    if name == 'py-shell-quote':
+        try:
+            tree = ast.parse(text)
+            bindings = {'shlex', 'str'}
+            if any((isinstance(n, ast.Name) and n.id in bindings and isinstance(n.ctx, ast.Store)) or
+                   (isinstance(n, ast.arg) and n.arg in bindings) or
+                   (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in bindings) or
+                   (isinstance(n, ast.ImportFrom) and any((a.asname or a.name) in bindings | {'*'} for a in n.names)) or
+                   (isinstance(n, ast.Import) and any((a.asname or a.name) in bindings and
+                        (a.name != 'shlex' or (a.asname or a.name) != 'shlex') for a in n.names))
+                   for n in ast.walk(tree)):
+                return None
+            imported = any(isinstance(n, ast.Import) and n.lineno < finding['line'] and any(a.name == 'shlex' and a.asname in (None, 'shlex')
+                           for a in n.names) for n in tree.body)
+            if not imported:
+                position = 0
+                for n in tree.body:
+                    if (isinstance(n, ast.Expr) and isinstance(n.value, (ast.Str, ast.Constant)) and
+                            isinstance(getattr(n.value, 'value', getattr(n.value, 's', None)), str)) or (
+                            isinstance(n, ast.ImportFrom) and n.module == '__future__'):
+                        position = n.end_lineno
+                    else:
+                        break
+                lines = after.splitlines(True)
+                # Keep shebang/encoding comments before the import as well.
+                while position < len(lines) and (lines[position].startswith('#') or not lines[position].strip()):
+                    position += 1
+                lines.insert(position, 'import shlex\n')
+                after = ''.join(lines)
+            ast.parse(after)
+        except SyntaxError:
+            return None
     return {'file': finding['file'], 'before': text, 'after': after,
             'title': 'Автоисправление %s: %s:%d' % (name, finding['file'], finding['line'])}
 
 
 def unified_diff(relpath, before, after):
-    return ''.join(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
-                                        'a/' + relpath, 'b/' + relpath, n=3))
+    from ..common.diffs import unified
+    return unified(relpath, before, after)

@@ -1,0 +1,13 @@
+[
+  {
+    "path": ".uimix/evidence/overview.html",
+    "findings": [],
+    "score": {
+      "value": 0,
+      "grade": "crafted",
+      "rules": 0,
+      "clusters": [],
+      "hint": "nothing fires"
+    }
+  }
+]

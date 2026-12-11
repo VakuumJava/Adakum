@@ -3,7 +3,7 @@ import json
 import re
 import time
 
-from . import auth, logic
+from . import auth, logic, observability
 from .app import HTTPError, route
 from .db import now
 
@@ -149,6 +149,34 @@ def sla(h):
     return logic.our_sla(h.app.db, 60)
 
 
+@route('GET', '/api/sla/report')
+def sla_report(h):
+    return observability.sla_report(h.app.db, h.query)
+
+
+@route('GET', '/api/sla/export.csv')
+def sla_export(h):
+    report = observability.sla_report(h.app.db, h.query)
+    h.send(200, observability.sla_csv(report), 'text/csv; charset=utf-8',
+           headers={'Content-Disposition': 'attachment; filename="adkit-sla.csv"'})
+
+
+@route('GET', '/api/diagnostics')
+def diagnostics(h):
+    return observability.diagnostics(h.app.db)
+
+
+@route('GET', '/api/diagnostics/export.json')
+def diagnostic_export(h):
+    h.send(200, observability.diagnostics(h.app.db),
+           headers={'Content-Disposition': 'attachment; filename="adkit-diagnostics.json"'})
+
+
+@route('GET', '/api/journal')
+def journal(h):
+    return observability.journal(h.app.db, h.query)
+
+
 # ============================================================ агенты (токены команды)
 
 @route('GET', '/api/agents')
@@ -225,6 +253,23 @@ def update_service(h, sid):
     if not fields:
         raise ValueError('нечего менять')
     db = h.app.db
+    if not db.one('SELECT id FROM services WHERE id=?', (int(sid),)):
+        raise KeyError('сервис не найден')
+    if 'port' in fields:
+        fields['port'] = int(fields['port']) if fields['port'] not in ('', None) else None
+        if fields['port'] is not None and not 1 <= fields['port'] <= 65535:
+            raise ValueError('порт должен быть от 1 до 65535')
+    if 'proto' in fields and fields['proto'] not in ('http', 'tcp'):
+        raise ValueError('протокол: http или tcp')
+    if 'name' in fields:
+        fields['name'] = str(fields['name']).strip()[:80]
+        if not fields['name']:
+            raise ValueError('имя сервиса обязательно')
+        if db.one('SELECT id FROM services WHERE name=? AND id != ?', (fields['name'], int(sid))):
+            raise ValueError('сервис с таким именем уже есть')
+    for key in ('path', 'owner', 'forcad_task', 'container', 'compose'):
+        if key in fields:
+            fields[key] = str(fields[key]).strip()[:500]
     with db.write() as con:
         con.execute('UPDATE services SET %s, updated=? WHERE id=?' % ', '.join('%s=?' % k for k in fields),
                     list(fields.values()) + [now(), int(sid)])

@@ -1,0 +1,4 @@
+# Optional local analyzers, separate from the dependency-free adkit core.
+# Versions verified against PyPI on 2026-12-11.
+bandit==1.9.4
+semgrep==1.189.0

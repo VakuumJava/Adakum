@@ -1,0 +1,10 @@
+
+adkit/server/static/index.html
+  SLOP 0/100  crafted
+  ✓ ok
+
+adkit/server/static/style.css
+  SLOP 0/100  crafted
+  ✓ ok
+
+summary  2 files, 0 failing rule(s), 0 warning(s), worst slop 0/100

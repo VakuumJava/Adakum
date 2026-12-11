@@ -72,6 +72,9 @@ class Handler(BaseHTTPRequestHandler):
     server_version = 'adkit'
     sys_version = ''
     protocol_version = 'HTTP/1.1'
+    # Small header/body writes on a persistent connection must not wait for
+    # Nagle + delayed ACK before the client receives the JSON body.
+    disable_nagle_algorithm = True
 
     @property
     def app(self):

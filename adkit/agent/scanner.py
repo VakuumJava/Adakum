@@ -23,7 +23,7 @@ LANG_BY_EXT = {
 LANG_BY_NAME = {'dockerfile': 'config', 'docker-compose.yml': 'config', 'docker-compose.yaml': 'config',
                 'nginx.conf': 'config', 'compose.yml': 'config', 'compose.yaml': 'config'}
 SKIP_DIRS = {'.git', '.hg', '.svn', 'node_modules', 'vendor', 'venv', '.venv', '__pycache__', 'dist', 'build',
-             'target', '.idea', '.vscode', 'site-packages', 'bower_components', '.gradle', '.next'}
+             'target', '.idea', '.vscode', 'site-packages', 'bower_components', '.gradle', '.next', '.lab', '.uimix'}
 DEFAULT_MAX = 1000000
 SOURCE_MAX = 262144
 SOURCE_TOTAL = 8 * 1024 * 1024
@@ -82,8 +82,10 @@ def _text(full):
         head = handle.read(8192)
         if b'\x00' in head:
             return None
-        rest = handle.read()
+        rest = handle.read(DEFAULT_MAX + 1 - len(head))
     data = head + rest
+    if len(data) > DEFAULT_MAX:
+        return None
     try:
         return data.decode('utf-8')
     except UnicodeDecodeError:
@@ -160,7 +162,8 @@ def scan_text(rel, text, lang):
             snippet = line.strip()[:300]
             found.append({
                 'rule': rule[0], 'vclass': rule[1], 'severity': severity, 'confidence': confidence, 'lang': lang,
-                'file': rel, 'line': number, 'col': match.start() + 1, 'snippet': snippet,
+                'file': rel, 'line': number, 'col': match.start() + 1,
+                'snippet': '[скрыто: возможный секрет]' if rule[1] == 'secret' else snippet,
                 'message': rule[5], 'fix': rule[6], 'fingerprint': fingerprint(rule[0], rel, snippet),
                 'autofix': None,
             })

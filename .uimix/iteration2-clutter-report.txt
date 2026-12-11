@@ -1,0 +1,10 @@
+
+adkit/server/static/index.html
+  ✓ ok
+
+adkit/server/static/style.css
+  WARN font-size-sprawl     7 distinct font-size values (comfortable 6)
+  WARN box-shadow-sprawl    5 distinct box-shadow values (comfortable 3)
+  WARN spacing-sprawl       10 distinct spacing value values (comfortable 9)
+
+summary  2 file(s), 0 failing, 3 warning(s)

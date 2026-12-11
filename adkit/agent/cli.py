@@ -5,13 +5,12 @@
   adkit-agent sync              # забрать задачи (патчи) и выполнить
   adkit-agent nginx-logging --out /etc/nginx/conf.d/adkit-log.conf
 
-Агент не выполняет код проекта: скан читает файлы, патчи применяет утилита patch.
+Скан не выполняет код проекта. Дополнительные проверки патчей запускаются только из локальной политики оператора.
 """
 import argparse
-import hashlib
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import time
@@ -21,10 +20,6 @@ from ..common import panel as P
 
 def backup_root():
     return os.environ.get('ADKIT_BACKUPS') or '/var/lib/adkit/backups'
-
-
-def _sha(text):
-    return hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()
 
 
 def cmd_setup(args):
@@ -57,6 +52,9 @@ def cmd_discover(args):
     except (OSError, subprocess.SubprocessError) as exc:
         print('docker недоступен: %s' % exc, file=sys.stderr)
         return 1
+    if out.returncode:
+        print('docker ps: %s' % (out.stderr.strip() or 'ошибка Docker'), file=sys.stderr)
+        return 1
     services = []
     for line in out.stdout.splitlines():
         parts = line.split('\t')
@@ -85,46 +83,83 @@ def cmd_discover(args):
 
 
 def cmd_scan(args):
+    from . import tooling
     root = os.path.abspath(args.path)
+    if not os.path.isdir(root):
+        raise ValueError('каталог сканирования не найден')
     service = args.service or os.path.basename(root.rstrip('/'))
     findings = scanner.scan(root, exclude=args.exclude)
     for f in findings:
+        f['source'] = 'builtin'
         if f.get('autofix'):
             fix = autofix.autofix(root, f)
             if fix:
                 f['autofix_diff'] = autofix.unified_diff(fix['file'], fix['before'], fix['after'])
+    runs = [{'tool': 'builtin', 'status': 'completed', 'findings': len(findings)}]
+    extra, external_runs = tooling.analyze(root, getattr(args, 'tool', []), args.exclude,
+        timeout=getattr(args, 'tool_timeout', 120), semgrep_config=getattr(args, 'semgrep_config', None))
+    findings.extend(extra)
+    runs.extend(external_runs)
+    for path in getattr(args, 'sarif', []):
+        extra, rejected = tooling.sarif(tooling.read_json(path), root)
+        findings.extend(extra)
+        runs.append({'tool': 'sarif', 'status': 'partial' if rejected else 'completed',
+                     'findings': len(extra), 'rejected': rejected})
+    if args.codeql:
+        from . import codeql
+        row = {'tool': 'codeql', 'status': 'missing', 'findings': 0}
+        runs.append(row)
+        if codeql.available():
+            try:
+                extra = codeql.analyze(root, allow_build=getattr(args, 'allow_codeql_build', False))
+                findings.extend(dict(f, source='codeql') for f in extra)
+                row.update(status='completed', findings=len(extra))
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                row.update(status='error', error=str(exc)[:300])
+    unique = {f['fingerprint']: f for f in findings}
+    findings = sorted(unique.values(), key=lambda f: (
+        {'critical': 0, 'high': 1, 'medium': 2, 'low': 3, 'info': 4}.get(f['severity'], 5), f['file'], f['line']))
     counts = {}
     for f in findings:
         counts[f['severity']] = counts.get(f['severity'], 0) + 1
     print('файлы: %s' % json.dumps(scanner.languages(root, args.exclude), ensure_ascii=False))
     print('находки: %s' % json.dumps(counts, ensure_ascii=False))
+    for run in runs:
+        print('  %s: %s, находок %s%s' % (run['tool'], run['status'], run['findings'],
+              ' — ' + run['error'] if run.get('error') else ''))
     for f in findings[:args.show]:
         print('  [%s] %s  %s:%d  %s' % (f['severity'], f['rule'], f['file'], f['line'], f['snippet'][:100]))
     if args.out:
         with open(args.out, 'w', encoding='utf-8') as handle:
             json.dump(findings, handle, ensure_ascii=False, indent=1)
-        print('отчёт: %s' % args.out)
-    source = 'scan'
-    if args.codeql:
-        from ..agent import codeql
-        if not codeql.available():
-            print('codeql не установлен — пропускаю (быстрый скан уже выполнен)')
-        else:
-            print('CodeQL: собираю базу и анализирую (может занять минуты)…')
-            try:
-                extra = codeql.analyze(root)
-                findings.extend(extra)
-                source = 'scan+codeql'
-                print('CodeQL добавил находок: %d' % len(extra))
-            except (RuntimeError, OSError) as exc:
-                print('CodeQL не отработал: %s' % exc)
+        with open(args.out + '.runs.json', 'w', encoding='utf-8') as handle:
+            json.dump(runs, handle, ensure_ascii=False, indent=2)
+        print('отчёт: %s; запуски: %s.runs.json' % (args.out, args.out))
     if args.push:
         panel = P.Panel()
         panel.post('/agent/services', {'services': [{'name': service, 'kind': args.kind, 'path': root}]})
-        result = panel.post('/agent/findings', {'service': service, 'findings': findings, 'source': source})
+        result = panel.post('/agent/findings', {'service': service, 'findings': findings, 'source': 'scan'})
         files = [{'path': p, 'content': c} for p, c in scanner.sources(root, args.exclude)]
         panel.post('/agent/sources', {'service': service, 'files': files, 'replace': True})
         print('в панель: новых %d, всего %d; исходников %d' % (result['new'], result['total'], len(files)))
+    return 3 if any(r['status'] != 'completed' for r in runs) else 0
+
+
+def cmd_tools(args):
+    from . import tooling
+    rows = tooling.doctor()
+    print(json.dumps(rows, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_probe(args):
+    from . import probe
+    report = probe.run(args.target, args.port, args.allowed_cidr)
+    rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.out:
+        with open(args.out, 'w', encoding='utf-8') as handle:
+            handle.write(rendered + '\n')
+    print(rendered)
     return 0
 
 
@@ -165,76 +200,14 @@ def cmd_harden(args):
     return 0
 
 
-def _backup(patch_id, rel, root):
-    src = os.path.join(root, rel)
-    dest = os.path.join(backup_root(), str(patch_id), rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if os.path.exists(src):
-        shutil.copy2(src, dest)
-        return True
-    open(dest + '.absent', 'w').close()
-    return False
-
-
-def _patch(root, diff, reverse=False, dry=False):
-    cmd = ['patch', '-p1', '--forward', '--batch', '--no-backup-if-mismatch', '-d', root]
-    if reverse:
-        cmd.append('-R')
-    if dry:
-        cmd.append('--dry-run')
-    return subprocess.run(cmd, input=diff, capture_output=True, text=True, timeout=60)
-
-
 def apply_patch(task):
-    """Применить одобренный патч: проверка хэшей, резервная копия, dry-run, применение."""
-    root = task['path']
-    if not root or not os.path.isdir(root):
-        return 'failed', 'каталог сервиса не найден: %s' % root
-    for item in task.get('files') or []:
-        full = os.path.join(root, item['path'])
-        if item.get('sha_before') and os.path.exists(full):
-            with open(full, encoding='utf-8', errors='surrogateescape') as handle:
-                if _sha(handle.read()) != item['sha_before']:
-                    return 'failed', 'файл %s изменился после создания патча: применение отменено' % item['path']
-    dry = _patch(root, task['diff'], dry=True)
-    if dry.returncode != 0:
-        return 'failed', 'патч не ложится на текущий код:\n' + (dry.stdout + dry.stderr)[-2000:]
-    for item in task.get('files') or []:
-        _backup(task['patch_id'], item['path'], root)
-    done = _patch(root, task['diff'])
-    if done.returncode != 0:
-        return 'failed', 'ошибка применения:\n' + (done.stdout + done.stderr)[-2000:]
-    restart = task.get('container')
-    note = done.stdout[-1500:]
-    if restart:
-        r = subprocess.run(['docker', 'restart', restart], capture_output=True, text=True, timeout=120)
-        note += '\nперезапуск %s: код %d' % (restart, r.returncode)
-    return 'done', note
+    from . import patching
+    return patching.apply(task, backup_root())
 
 
 def revert_patch(task):
-    root = task['path']
-    base = os.path.join(backup_root(), str(task['patch_id']))
-    if not os.path.isdir(base):
-        return 'failed', 'резервной копии нет'
-    restored = []
-    for dirpath, _, files in os.walk(base):
-        for name in files:
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, base)
-            target = os.path.join(root, rel)
-            if name.endswith('.absent'):
-                rel = os.path.relpath(full[:-len('.absent')], base)
-                target = os.path.join(root, rel)
-                if os.path.exists(target):
-                    os.remove(target)
-            else:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                shutil.copy2(full, target)
-            restored.append(rel)
-    if task.get('container'):
-        subprocess.run(['docker', 'restart', task['container']], capture_output=True, timeout=120)
-    return 'done', 'восстановлено файлов: %d' % len(restored)
+    from . import patching
+    return patching.revert(task, backup_root())
 
 
 def cmd_sync(args):
@@ -341,7 +314,21 @@ def main(argv=None):
     c.add_argument('--out', help='сохранить находки в JSON-файл')
     c.add_argument('--show', type=int, default=30)
     c.add_argument('--codeql', action='store_true', help='дополнительно прогнать CodeQL (если установлен)')
+    c.add_argument('--allow-codeql-build', action='store_true', help='разрешить CodeQL запускать сборку проекта')
+    c.add_argument('--tool', action='append', choices=('bandit', 'semgrep', 'gitleaks'), default=[],
+                   help='дополнительный локальный сканер; можно повторять')
+    c.add_argument('--tool-timeout', type=int, default=120, help='лимит времени каждого сканера, с')
+    c.add_argument('--semgrep-config', help='локальный файл правил; по умолчанию правила adkit')
+    c.add_argument('--sarif', action='append', default=[], help='импорт SARIF другого сканера; можно повторять')
     c.set_defaults(fn=cmd_scan)
+    tools = sub.add_parser('tools', help='проверить наличие и версии внешних инструментов')
+    tools.set_defaults(fn=cmd_tools)
+    p = sub.add_parser('probe', help='проверить указанные TCP-порты одной разрешённой цели через Nmap')
+    p.add_argument('--target', required=True, help='IPv4 или IPv6, без DNS')
+    p.add_argument('--port', action='append', type=int, required=True, help='порт; можно повторять')
+    p.add_argument('--allowed-cidr', action='append', required=True, help='разрешённая подсеть; можно повторять')
+    p.add_argument('--out', help='сохранить JSON-отчёт')
+    p.set_defaults(fn=cmd_probe)
     y = sub.add_parser('sync', help='выполнять задачи панели (патчи)')
     y.add_argument('--once', action='store_true')
     y.add_argument('--interval', type=int, default=20)

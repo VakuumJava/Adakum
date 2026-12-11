@@ -1,0 +1,9 @@
+BRIEF CHECK — ./.uimix/DESIGN-BRIEF.json
+
+  warn locale/font        no Cyrillic `unicode-range` found; check the face with fonts.py before shipping
+  warn fonts              7 font-family declaration(s)
+  warn fonts/pairing      one family only; a code or display role is probably falling back to a generic
+  FAIL copy               1 placeholder(s): app.js:14 'todo'
+
+11 pass, 3 warn, 1 fail, 0 inconclusive
+The artifact does not honour the brief. Fix the build, not the brief.

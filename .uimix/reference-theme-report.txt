@@ -1,0 +1,15 @@
+{
+  "style": "dark-mode",
+  "theme": "pack",
+  "contrast_failures": [],
+  "contrast_warnings": [],
+  "palette_failures": [],
+  "palette_warnings": [
+    {
+      "rule": "rainbow-palette",
+      "value": "#7C9EFF,#68D3C0,#F0B45A",
+      "severity": "warn",
+      "detail": "primary, secondary and accent sit 55/133/172 deg apart -- three identities competing"
+    }
+  ]
+}

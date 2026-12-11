@@ -20,22 +20,29 @@
 </div>
 
 <div id="app" class="app hidden">
-  <aside class="side">
+  <aside id="sidebar" class="side" aria-label="Навигация">
     <div class="brand">adkit</div>
-    <nav id="nav">
+    <div id="nav">
+    <nav aria-label="Защита сервисов">
       <a href="#/overview" data-r="overview">Обзор</a>
       <a href="#/services" data-r="services">Сервисы</a>
       <a href="#/findings" data-r="findings">Находки</a>
       <a href="#/patches" data-r="patches">Патчи</a>
       <a href="#/attacks" data-r="attacks">Атаки на нас</a>
+      <a href="#/sla" data-r="sla">SLA</a>
+    </nav>
+    <nav aria-label="Команда и игра">
       <a href="#/exploits" data-r="exploits">Эксплойты</a>
       <a href="#/flags" data-r="flags">Флаги</a>
       <a href="#/board" data-r="board">Табло</a>
       <a href="#/chat" data-r="chat">Чат</a>
-      <a href="#/sla" data-r="sla">SLA</a>
       <a href="#/team" data-r="team">Команда</a>
+    </nav>
+    <nav aria-label="Работа панели">
+      <a href="#/ops" data-r="ops">Диагностика</a>
       <a href="#/help" data-r="help">Помощь</a>
     </nav>
+    </div>
     <div class="side-foot">
       <div id="live" class="live">● нет связи</div>
       <div id="me" class="me"></div>
@@ -44,6 +51,7 @@
   </aside>
   <main>
     <header class="top">
+      <button id="menuToggle" class="btn small" type="button" aria-controls="sidebar" aria-expanded="true">Меню</button>
       <div id="crumbs" class="crumbs"></div>
       <div id="round" class="round"></div>
     </header>
@@ -51,7 +59,7 @@
   </main>
 </div>
 
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body>
 </html>

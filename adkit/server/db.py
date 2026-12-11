@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS sources(service_id INTEGER, path TEXT, content TEXT, 
     PRIMARY KEY(service_id, path));
 CREATE TABLE IF NOT EXISTS sla(id INTEGER PRIMARY KEY, round INTEGER, service TEXT, status INTEGER,
     message TEXT, source TEXT, ts REAL, UNIQUE(round, service, source));
+CREATE INDEX IF NOT EXISTS sla_service_round ON sla(source, service, round DESC);
 CREATE TABLE IF NOT EXISTS health(service TEXT PRIMARY KEY, ok INTEGER, detail TEXT, latency REAL, ts REAL);
 CREATE TABLE IF NOT EXISTS attacks(id INTEGER PRIMARY KEY, signature TEXT UNIQUE, service TEXT,
     endpoint TEXT, vclasses TEXT, rules TEXT, summary TEXT, severity TEXT, first_ts REAL, last_ts REAL,
@@ -53,6 +54,21 @@ CREATE TABLE IF NOT EXISTS testjobs(id INTEGER PRIMARY KEY, exploit_id INTEGER, 
 CREATE TABLE IF NOT EXISTS game(key TEXT PRIMARY KEY, value TEXT, updated REAL);
 CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, ts REAL, user TEXT, kind TEXT, text TEXT,
     ref TEXT DEFAULT '', level TEXT DEFAULT 'info');
+CREATE INDEX IF NOT EXISTS activity_kind_id ON activity(kind, id DESC);
+CREATE TABLE IF NOT EXISTS activity_search(id INTEGER PRIMARY KEY, text_folded TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS activity_search_insert AFTER INSERT ON activity BEGIN
+    INSERT OR REPLACE INTO activity_search(id, text_folded) VALUES(NEW.id, casefold(NEW.text));
+END;
+CREATE TRIGGER IF NOT EXISTS activity_search_update AFTER UPDATE OF id, text ON activity BEGIN
+    DELETE FROM activity_search WHERE id=OLD.id;
+    INSERT OR REPLACE INTO activity_search(id, text_folded) VALUES(NEW.id, casefold(NEW.text));
+END;
+CREATE TRIGGER IF NOT EXISTS activity_search_delete AFTER DELETE ON activity BEGIN
+    DELETE FROM activity_search WHERE id=OLD.id;
+END;
+INSERT OR IGNORE INTO activity_search(id, text_folded)
+    SELECT id, casefold(text) FROM activity
+    WHERE NOT EXISTS(SELECT 1 FROM activity_search WHERE activity_search.id=activity.id);
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, ts REAL, user TEXT, service_id INTEGER, text TEXT);
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, target TEXT, kind TEXT, payload TEXT,
     status TEXT DEFAULT 'pending', result TEXT DEFAULT '', created REAL, updated REAL, agent_id INTEGER);
@@ -94,6 +110,7 @@ class DB:
         if con is None:
             con = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=False)
             con.row_factory = sqlite3.Row
+            con.create_function('casefold', 1, lambda value: str(value or '').casefold())
             con.execute('PRAGMA journal_mode=WAL')
             con.execute('PRAGMA synchronous=NORMAL')
             con.execute('PRAGMA foreign_keys=OFF')
@@ -107,8 +124,13 @@ class DB:
 
         def __enter__(self):
             self.db.lock.acquire()
-            self.con = self.db.con()
-            self.con.execute('BEGIN IMMEDIATE')
+            try:
+                self.con = self.db.con()
+                self.con.execute('BEGIN IMMEDIATE')
+            except BaseException:
+                # __exit__ is not called when entering a context fails.
+                self.db.lock.release()
+                raise
             return self.con
 
         def __exit__(self, kind, value, tb):

@@ -238,7 +238,7 @@ class AutofixTests(unittest.TestCase):
 
     def test_shell_quote(self):
         out = self.fix('python', 'os.system(f"ping {host}")\n', 'py-cmdi-shell')
-        self.assertIn('{shlex.quote(host)}', out)
+        self.assertIn('{shlex.quote(str(host))}', out)
 
     def test_c_gets_needs_declared_array_and_is_idempotent(self):
         text = '#include <stdio.h>\nint main(void) {\n    char buf[64];\n    gets(buf);\n    return 0;\n}\n'

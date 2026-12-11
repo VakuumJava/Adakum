@@ -58,11 +58,13 @@ class ForcAD:
         for prefix in prefixes:
             status, raw = _request(self.base + prefix + path, timeout=self.timeout)
             if status == 200:
-                self.prefix = prefix
                 try:
-                    return json.loads(raw.decode('utf-8', 'replace'))
+                    data = json.loads(raw.decode('utf-8', 'replace'))
                 except ValueError:
-                    raise GameError('ForcAD вернул не JSON: %s' % path)
+                    last = '200, ответ не JSON'
+                    continue
+                self.prefix = prefix
+                return data
             last = status
         raise GameError('ForcAD %s: HTTP %s' % (path, last))
 

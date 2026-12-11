@@ -46,9 +46,16 @@ def run_testjobs(panel):
     settings = panel.get('/farm/settings')
     regex = settings.get('flag_regex') or farm.forcad.FLAG_RE
     for job in panel.get('/farm/testjobs'):
-        code = base64.b64decode(job.get('code_b64', ''))
+        if not farm.in_game_network(job['target_ip'], settings.get('allowed_cidrs', ''), settings.get('our_ip', '')):
+            panel.post('/farm/testjobs/%d' % job['id'], {'status': 'failed', 'flags': 0,
+                       'result': 'цель не входит в текущую разрешённую сеть или принадлежит нашей команде'})
+            continue
         panel.post('/farm/testjobs/%d' % job['id'], {'status': 'running'})
-        flags, error, seconds = farm.run_exploit(code, job['target_ip'], job.get('timeout') or 30, regex)
+        try:
+            code = base64.b64decode(job.get('code_b64', ''), validate=True)
+            flags, error, seconds = farm.run_exploit(code, job['target_ip'], job.get('timeout') or 30, regex)
+        except (OSError, ValueError, TypeError) as exc:
+            flags, error, seconds = [], 'ошибка запуска: ' + type(exc).__name__, 0.0
         panel.post('/farm/testjobs/%d' % job['id'], {
             'status': 'failed' if error and not flags else 'done', 'flags': len(flags),
             'result': ('ошибка: ' + error if error else 'флагов: %d за %.1f с\n' % (len(flags), seconds)) + '\n'.join(flags)})
