@@ -84,7 +84,7 @@ class DashboardTests(unittest.TestCase):
     def test_disabled_optional_component_not_consulted_for_dashboard(self):
         self.sample(4)
         self.db.set_meta('s.farm_timeout', '')
-        with patch.object(observability, 'farm_status', create=True, side_effect=AssertionError):
+        with patch.object(observability, 'farm_status', side_effect=AssertionError):
             self.assertEqual(routes.overview(self.h)['services'][0]['sla']['current'], 101)
             checks = {c['id'] for c in routes.diagnostics(self.h)['checks']}
             self.assertIn('service-%d' % self.sid, checks)
@@ -101,3 +101,11 @@ class DashboardTests(unittest.TestCase):
                 self.assertNotIn('OLD-VALUE', json.dumps(result))
                 self.assertIn('service-%d' % self.sid, {c['id'] for c in result['checks']})
                 self.assertEqual(self.db.meta('s.farm_timeout'), old)
+
+    def test_missing_or_invalid_timestamps_do_not_count_as_fresh(self):
+        for stamp, expected in [(None, 0), ('bad', 0), (1001, 0), (99, 0), (100, 1), (999, 1)]:
+            with self.subTest(stamp=stamp), patch.object(observability, 'now', return_value=1000):
+                self.db.set_game('scan:%d' % self.sid, {'status': 'completed', 'ts': stamp})
+                checks = routes.diagnostics(self.h)['checks']
+                report = next(c for c in checks if c['id'] == 'scans')
+                self.assertEqual(report['state'], 'ok' if expected else 'warn')

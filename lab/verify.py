@@ -40,7 +40,7 @@ def main():
 
     def verdict(service, status):
         board = lab.fetch(board_url + '/api/client/scoreboard/')
-        team_id = next(t['id'] for t in board['teams'] if t['ip'] == 'team-alpha')
+        team_id = next(t['id'] for t in board['teams'] if t['ip'] == lab.TEAM_IPS['alpha'])
         task_id = next(t['id'] for t in board['tasks'] if t['name'] == service)
         return any(x['team_id'] == team_id and x['task_id'] == task_id and x['status'] == status
                    for x in board.get('state', {}).get('team_tasks', []))

@@ -31,6 +31,14 @@ label input, label select, label textarea { margin-top: 4px; color: var(--text);
 
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
 .grid { display: grid; gap: 16px; }
+.farm-status { border-block: 1px solid var(--line); padding: 16px 0; }
+.farm-status > strong { font-size: 18px; }
+.farm-status p { margin: 8px 0 12px; }
+.farm-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid var(--line); padding-bottom: 16px; gap: 16px; }
+.farm-metric { display: flex; flex-direction: column; gap: 4px; }
+.farm-metric strong { font: 600 30px/1.2 var(--mono); }
+.farm-metric > span { color: var(--muted); }
+@media (max-width: 600px) { .farm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .g2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
 .g3 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .overview-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }

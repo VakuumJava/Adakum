@@ -112,6 +112,29 @@ class AttackApi(unittest.TestCase):
         self.assertIn("' OR 1=1--", ex['code'])
         self.assertIn('ATTACK', ex['code'])
 
+    def test_netscan_stores_only_allowed_hosts(self):
+        body = {'round': 7, 'results': [
+            {'ip': '10.60.3.2', 'open': [{'port': 80, 'proto': 'tcp', 'service': 'http', 'product': 'nginx',
+                                          'version': '1.25'}], 'error': ''},
+            {'ip': '8.8.8.8', 'open': [{'port': 22, 'proto': 'tcp'}], 'error': ''},
+            {'ip': '10.60.0.1', 'open': [{'port': 443, 'proto': 'tcp'}], 'error': ''},
+        ]}
+        status, data = self.req('POST', '/farm/netscan', body, token=self.farm_token)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data['saved'], 1)
+        rows = self.api('GET', '/api/netscan')
+        self.assertEqual([(r['team_ip'], r['port'], r['service']) for r in rows], [('10.60.3.2', 80, 'http')])
+
+    def test_netscan_settings_are_validated_and_reach_farm(self):
+        with self.assertRaises(ValueError):
+            logic.update_settings(self.db, {'netscan_ports': '22,99999'}, 'test')
+        with self.assertRaises(ValueError):
+            logic.update_settings(self.db, {'netscan_ports': 'abc'}, 'test')
+        logic.update_settings(self.db, {'netscan_enabled': 1, 'netscan_ports': '22,80'}, 'test')
+        cfg = self.farm_get('/farm/settings')
+        self.assertEqual(cfg['netscan_enabled'], '1')
+        self.assertEqual(cfg['netscan_ports'], '22,80')
+
     def test_farm_token_cannot_use_browser_api(self):
         status, _ = self.req('GET', '/api/exploits', token=self.farm_token)
         self.assertEqual(status, 401)

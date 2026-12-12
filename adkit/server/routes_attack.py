@@ -173,6 +173,8 @@ def farm_settings(h):
 
 @route('GET', '/farm/exploits', 'farm')
 def farm_exploits(h):
+    if logic.settings(h.app.db, 'farm')['farm_enabled'] != '1':
+        return []
     rows = h.app.db.all('SELECT id, name, service, sha, timeout, code FROM exploits WHERE enabled=1 ORDER BY name')
     for row in rows:
         row['code_b64'] = base64.b64encode(row.pop('code') or b'').decode()
@@ -197,6 +199,50 @@ def farm_targets(h):
             'attack_data': db.game('attack_data'), 'tasks': db.game('tasks', [])}
 
 
+@route('POST', '/farm/netscan', 'farm')
+def farm_netscan(h):
+    """Итог сетевого скана: порты и версии только у команд из разрешённых подсетей."""
+    data = h.body()
+    db = h.app.db
+    cfg = logic.settings(db, 'farm')
+    rnd = int(data.get('round') or 0)
+    results = data.get('results') or []
+    if not isinstance(results, list) or len(results) > 64:
+        raise ValueError('слишком много результатов скана')
+    saved, ts = 0, now()
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        ip = str(item.get('ip', ''))
+        if not logic.allowed(db, ip) or ip == cfg.get('our_ip', ''):
+            continue
+        for port in (item.get('open') or [])[:32]:
+            if not isinstance(port, dict):
+                continue
+            try:
+                number = int(port.get('port'))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= number <= 65535:
+                continue
+            db.run('INSERT INTO netscan(team_ip, round, port, proto, service, product, version, ts) '
+                   'VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(team_ip, round, port) DO UPDATE SET '
+                   'proto=excluded.proto, service=excluded.service, product=excluded.product, '
+                   'version=excluded.version, ts=excluded.ts',
+                   (ip, rnd, number, str(port.get('proto', 'tcp'))[:8], str(port.get('service', ''))[:60],
+                    str(port.get('product', ''))[:80], str(port.get('version', ''))[:80], ts))
+            saved += 1
+    h.publish('netscan')
+    return {'saved': saved}
+
+
+@route('GET', '/api/netscan')
+def netscan_list(h):
+    """Открытые порты по командам за последний раунд скана."""
+    return h.app.db.all('SELECT team_ip, round, port, proto, service, product, version, ts FROM netscan '
+                        'WHERE round=(SELECT MAX(round) FROM netscan) ORDER BY team_ip, port LIMIT 1000')
+
+
 @route('GET', '/farm/queue', 'farm')
 def farm_queue(h):
     return h.app.db.all("SELECT flag, exploit_id, team_ip, service, round, source FROM flags "
@@ -210,6 +256,10 @@ def farm_report(h):
     db = h.app.db
     logic.store_runs(db, int(data.get('round') or 0), data.get('runs') or [])
     counts = logic.store_flags(db, data.get('flags') or [], user='farm')
+    db.set_game('farm_report', {'round': int(data.get('round') or 0), 'ts': now(),
+        'runs': len(data.get('runs') or []), 'flags': len(data.get('flags') or []),
+        'accepted': counts.get('accepted', 0), 'agent_id': h.agent['id']})
+    h.publish('farm')
     h.publish('exploits')
     h.publish('flags')
     if counts.get('accepted'):
@@ -230,6 +280,9 @@ def exploit_test(h, eid):
     target = str(data.get('target_ip', '')).strip()
     if not logic.allowed(db, target):
         raise ValueError('цель не из игровых подсетей (allowed_cidrs)')
+    our_ip = logic.settings(db, 'farm')['our_ip'] or (db.game('our_team') or {}).get('ip')
+    if target == our_ip:
+        raise ValueError('нельзя запускать атаку на свою команду')
     jid = db.run('INSERT INTO testjobs(exploit_id, target_ip, status, user, created, updated) '
                  "VALUES(?, ?, 'pending', ?, ?, ?)", (eid, target, h.who, now(), now()))
     db.log(h.who, 'exploit', 'пробный прогон эксплойта #%d по %s' % (eid, target), ref='exploit:%d' % eid)

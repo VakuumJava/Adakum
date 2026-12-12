@@ -1,7 +1,8 @@
 """Three small authenticated storage services for checker/patch/recovery exercises.
 
 Faults are local operator-controlled files, never unauthenticated network endpoints.
-Records require a randomly generated capability; there is no listing endpoint.
+Records require a capability. The explicitly enabled internal training debug route
+demonstrates a leak fixed by setting DEBUG=False; the public gateway blocks it.
 """
 import ast
 import contextlib
@@ -77,6 +78,16 @@ class Handler(BaseHTTPRequestHandler):
                                        'debug': bool(settings.get('DEBUG')), 'uptime': int(time.time() - self.server.started)})
         if not write and self.path == '/ping':
             return self.send_json(200, {'value': 'unexpected' if self.server.mode() == 'degraded' else 'pong'})
+        if not write and self.path == '/debug/records' and os.environ.get('ADKIT_TRAINING_DEBUG') == '1':
+            try:
+                debug = read_settings(self.server.source / 'settings.py').get('DEBUG')
+            except (OSError, ValueError, SyntaxError):
+                debug = False
+            if debug:
+                with self.server.connection() as con:
+                    rows = con.execute('SELECT content FROM records WHERE created > ? ORDER BY created DESC LIMIT 100',
+                                       (time.time() - 180,)).fetchall()
+                return self.send_json(200, {'records': [{'content': row[0]} for row in rows]})
         if write and self.path == '/records':
             try:
                 size = int(self.headers.get('Content-Length', '0'))
@@ -96,7 +107,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(201, {'id': rid, 'capability': capability})
         if not write and self.path.startswith('/records/'):
             rid = self.path[len('/records/'):]
-            supplied = self.headers.get('Authorization', '').removeprefix('Bearer ')
+            supplied = self.headers.get('Authorization', '')
+            if supplied.startswith('Bearer '):
+                supplied = supplied[len('Bearer '):]
             with self.server.connection() as con:
                 row = con.execute('SELECT capability, content FROM records WHERE id=?', (rid,)).fetchone()
             if not row or not hmac.compare_digest(row[0], hashlib.sha256(supplied.encode()).hexdigest()):

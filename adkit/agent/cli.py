@@ -43,7 +43,8 @@ def cmd_run_supervisor(args):
     from . import supervisor
     return supervisor.run(forcad_url=args.forcad, iface=args.capture, ports=args.ports, rotate=args.rotate,
                           health_interval=args.health_interval, sync_interval=args.sync_interval,
-                          game_interval=args.game_interval)
+                          game_interval=args.game_interval,
+                          scan_interval=args.scan_interval, scan_tools=args.scan_tool)
 
 
 def cmd_discover(args):
@@ -84,7 +85,7 @@ def cmd_discover(args):
     return 0
 
 
-def cmd_scan(args):
+def cmd_scan(args, panel=None):
     from . import tooling
     root = os.path.abspath(args.path)
     if not os.path.isdir(root):
@@ -138,12 +139,14 @@ def cmd_scan(args):
             json.dump(runs, handle, ensure_ascii=False, indent=2)
         print('отчёт: %s; запуски: %s.runs.json' % (args.out, args.out))
     if args.push:
-        panel = P.Panel()
+        panel = panel or P.Panel()
         panel.post('/agent/services', {'services': [{'name': service, 'kind': args.kind, 'path': root}]})
         result = panel.post('/agent/findings', {'service': service, 'findings': findings, 'source': 'scan'})
         files = [{'path': p, 'content': c} for p, c in scanner.sources(root, args.exclude)]
         panel.post('/agent/sources', {'service': service, 'files': files, 'replace': True})
         print('в панель: новых %d, всего %d; исходников %d' % (result['new'], result['total'], len(files)))
+        panel.post('/agent/scans', {'service': service, 'status': 'completed' if all(
+            r['status'] == 'completed' for r in runs) else 'partial', 'findings': len(findings), 'tools': runs})
     return 3 if any(r['status'] != 'completed' for r in runs) else 0
 
 
@@ -309,6 +312,10 @@ def main(argv=None):
     rn.add_argument('--health-interval', type=int, default=20, help='период локальной проверки, с')
     rn.add_argument('--sync-interval', type=int, default=15, help='период опроса очереди патчей, с')
     rn.add_argument('--game-interval', type=int, default=20, help='период опроса SLA ForcAD, с')
+    rn.add_argument('--scan-interval', type=int, default=300,
+                    help='автоскан каталогов сервисов каждые N секунд; 0 — выключить')
+    rn.add_argument('--scan-tool', action='append', choices=('bandit', 'semgrep', 'gitleaks'), default=[],
+                    help='внешний анализатор для автоскана (повторяемый)')
     rn.set_defaults(fn=cmd_run_supervisor)
     c = sub.add_parser('scan', help='скан исходников')
     c.add_argument('path')

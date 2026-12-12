@@ -1,0 +1,47 @@
+{
+  "started": 1797017533.10151,
+  "forcad_revision": "31d43ce2cf310e92dce4fe3ed9ef22ad4da6cbe9",
+  "checks": [
+    {
+      "name": "all_services_up",
+      "passed": true,
+      "at": 1797017533.622367
+    },
+    {
+      "name": "real_sla_ingestion",
+      "passed": true,
+      "at": 1797017533.7902157
+    },
+    {
+      "name": "patch_applied_to_real_file",
+      "passed": true,
+      "at": 1797017542.5689561
+    },
+    {
+      "name": "backup_restored",
+      "passed": true,
+      "at": 1797017557.0287902
+    },
+    {
+      "name": "fault_unavailable",
+      "passed": true,
+      "at": 1797017607.5596435
+    },
+    {
+      "name": "fault_degraded",
+      "passed": true,
+      "at": 1797017728.7504792
+    },
+    {
+      "name": "fault_corrupt",
+      "passed": true,
+      "at": 1797017850.680143
+    },
+    {
+      "name": "recovery",
+      "passed": true,
+      "at": 1797017869.5410578
+    }
+  ],
+  "finished": 1797017876.30334
+}

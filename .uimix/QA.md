@@ -169,3 +169,7 @@ RENDER QA — выбранные desktop/mobile сценарии провере�
 BRIEF QA — область проверки уточнена, ложное срабатывание enum разобрано; raw не PASS.
 PRODUCT QA — защитные сценарии PASS; превосходство атакующей фермы не оценивалось.
 SEO QA — не применяется к закрытой панели. Полный UIMixes READY не заявляется.
+
+
+## Automation integration, 2026-12-12
+See docs/automation-validation.md and docs/evidence/automation-check.json. Main panel ad.vakuum.cc, Chrome DevTools MCP. Screenshots and source hashes: .uimix/evidence/automation-manifest.json.

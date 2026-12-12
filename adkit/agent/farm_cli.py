@@ -5,11 +5,12 @@
   adkit-farm run --once          # один проход (для проверки)
 """
 import argparse
+import base64
 import sys
 import time
 
 from ..common import panel as P
-from . import farm
+from . import farm, netscan
 
 
 def _round_no(panel):
@@ -20,6 +21,7 @@ def _round_no(panel):
 
 
 def once(panel, settings):
+    deliver_report(panel)
     farm_cfg = panel.get('/farm/settings')
     exploits = panel.get('/farm/exploits')
     targets = panel.get('/farm/targets')
@@ -31,14 +33,34 @@ def once(panel, settings):
     report = farm.run_round(farm_cfg, exploits, targets, merged, round_no,
                             workers=int(farm_cfg.get('farm_workers') or 16), queue=queue)
     accepted = sum(1 for f in report['flags'] if f.get('status') == 'accepted')
-    panel.post('/farm/report', report)
+    deliver_report(panel)
     print('раунд %d: эксплойтов %d, целей %d, прогонов %d, флагов сдано %d (принято %d)' % (
         round_no, len(exploits), len(targets.get('teams', [])), len(report['runs']),
         len(report['flags']), accepted), flush=True)
+    run_netscan(panel, farm_cfg, targets, round_no)
     return round_no
 
 
-import base64
+def run_netscan(panel, cfg, targets, round_no):
+    """Сетевой скан команд из разрешённых подсетей. Выключен, пока не включён в панели (netscan_enabled)."""
+    if str(cfg.get('netscan_enabled', '0')) != '1':
+        return
+    try:
+        ports = netscan.parse_ports(cfg.get('netscan_ports'))
+        hosts = [team['ip'] for team in targets.get('teams', []) if team.get('ip')]
+        report = netscan.scan(hosts, cfg.get('allowed_cidrs', ''), cfg.get('our_ip', ''), ports)
+        panel.post('/farm/netscan', {'round': round_no, 'results': report['results']})
+        print('сетевой скан: проверено %d, пропущено %d' % (report['scanned'], len(report['skipped'])), flush=True)
+    except (P.PanelError, ValueError, OSError) as exc:
+        print('сетевой скан: %s' % exc, file=sys.stderr)
+
+
+def deliver_report(panel):
+    state = farm.load_state()
+    if state.get('pending_report') is not None:
+        panel.post('/farm/report', state['pending_report'])
+        state.pop('pending_report')
+        farm.save_state(state)
 
 
 def run_testjobs(panel):
@@ -64,24 +86,25 @@ def run_testjobs(panel):
 
 
 def cmd_run(args):
+    if args.poll < 1:
+        raise ValueError('--poll должен быть больше нуля')
     panel = P.Panel()
-    settings = panel.get('/farm/settings')
     if args.once:
-        once(panel, settings)
+        once(panel, panel.get('/farm/settings'))
         return 0
     last = -1
     while True:
         try:
+            deliver_report(panel)
             run_testjobs(panel)
         except P.PanelError as exc:
             print('тест-задачи: %s' % exc, file=sys.stderr)
         current = _round_no(panel)
         if current != last and current > 0:
             try:
-                once(panel, panel.get('/farm/settings'))
-            except P.PanelError as exc:
+                last = once(panel, panel.get('/farm/settings'))
+            except (P.PanelError, OSError, ValueError) as exc:
                 print('ошибка раунда: %s' % exc, file=sys.stderr)
-            last = current
         time.sleep(args.poll)
 
 
@@ -114,7 +137,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         return args.fn(args) or 0
-    except P.PanelError as exc:
+    except (P.PanelError, ValueError, OSError) as exc:
         print('ошибка: %s' % exc, file=sys.stderr)
         return 2
 

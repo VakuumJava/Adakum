@@ -33,3 +33,6 @@ links preserve the selected window. Keep a full-width table and selectable round
 strip; use text explanations for missing data and interval boundaries.
 The diagnostic download includes a fixed metadata allowlist, never raw settings,
 credentials, sources, request bodies or task payloads. No attack runner changes.
+
+## Automation repair
+Preserve existing dark console, system fonts, semantic status colours and drawer. Add a Farm destination with honest agent/round/scan state, runs, targets and pause/resume. User explicitly requested automatic scanning and CTF attacks on the primary panel; this supersedes the earlier defensive-only scope.

@@ -2,7 +2,7 @@
 """Reproducible local training: actual ForcAD + 3 teams × 3 services + adkit.
 
 Ports default to localhost; --domain generates HTTPS routes for an existing Caddy.
-No exploit scripts or farm worker are started.
+The farm attacks only the two training opponents on an isolated game network.
 Generated configuration and credentials stay in the ignored .lab directory.
 """
 import argparse
@@ -27,6 +27,8 @@ REVISION = '31d43ce2cf310e92dce4fe3ed9ef22ad4da6cbe9'
 PROJECT = 'adkit-training'
 PORTS = {'notes': 8101, 'vault': 8102, 'tasks': 8103}
 TEAMS = ('alpha', 'bravo', 'charlie')
+GAME_SUBNET = '172.30.77.0/24'
+TEAM_IPS = {team: '172.30.77.%d' % (11 + index) for index, team in enumerate(TEAMS)}
 PANEL = 'http://127.0.0.1:18081'
 BOARD = 'http://127.0.0.1:18080'
 
@@ -83,10 +85,28 @@ def prepare(public_domain=None, edge_network='vakuum-space_edge'):
     auth.ensure_password(db, credentials['panel_password'])
     if not credentials.get('agent_token'):
         credentials['agent_token'] = auth.create_agent(db, 'Учебный вулнбокс', 'vulnbox')
+    if not credentials.get('farm_token'):
+        credentials['farm_token'] = auth.create_agent(db, 'Учебная ферма', 'farm')
     write_json(credentials_file, credentials, True)
-    write_json(STATE / 'agent.json', {'panel': 'http://panel:8080', 'token': credentials['agent_token']}, True)
-    logic.update_settings(db, {'our_name': 'Alpha · наша команда', 'our_ip': 'team-alpha',
-                              'forcad_url': 'http://nginx', 'round_time': 30, 'allowed_cidrs': '127.0.0.0/8'}, 'lab')
+    primary = (STATE / 'primary.json').exists()
+    write_json(STATE / 'agent.json', {'panel': 'http://nginx:8082' if primary else 'http://panel:8080',
+        'token': credentials['primary_vulnbox_token'] if primary else credentials['agent_token']}, True)
+    write_json(STATE / 'farm.json', {'panel': 'http://nginx:8082' if primary else 'http://panel:8080',
+        'token': credentials['primary_farm_token'] if primary else credentials['farm_token']}, True)
+    logic.update_settings(db, {'our_name': 'Alpha · наша команда', 'our_ip': TEAM_IPS['alpha'],
+                              'forcad_url': 'http://nginx', 'round_time': 30,
+                              'allowed_cidrs': ','.join(TEAM_IPS[t] + '/32' for t in ('bravo', 'charlie')),
+                              'farm_workers': 4, 'farm_timeout': 10}, 'lab')
+    code = (ROOT / 'lab' / 'training_exploit.py').read_bytes()
+    for name, port in PORTS.items():
+        script = code.replace(b'TRAINING_PORT', str(port).encode())
+        # Preserve operator edits, disabled state and existing history on repeated prepare.
+        if not db.one('SELECT id FROM exploits WHERE name=?', ('training-' + name,)):
+            from adkit.server.db import now
+            db.run('INSERT INTO exploits(name,service,filename,code,sha,enabled,timeout,notes,author,created,updated) '
+                   'VALUES(?,?,?,?,?,1,10,?,?,?,?)', ('training-' + name, name, name + '.py', script,
+                   logic.sha(script.decode()), 'Учебный debug endpoint во внутренней сети; DEBUG=False закрывает утечку.',
+                   'lab', now(), now()))
     for team in TEAMS:
         for name, port in PORTS.items():
             source = STATE / 'teams' / team / 'source' / name
@@ -118,10 +138,13 @@ def prepare(public_domain=None, edge_network='vakuum-space_edge'):
             'tasks': [{'name': name, 'checker': name + '.py', 'checker_timeout': 8,
                        'checker_type': 'hackerdom', 'places': 1, 'puts': 1, 'gets': 1} for name in PORTS],
             'teams': [{'name': 'Alpha · наша команда' if team == 'alpha' else team.title(),
-                       'ip': 'team-' + team, 'highlighted': team == 'alpha'} for team in TEAMS]
+                       'ip': TEAM_IPS[team], 'highlighted': team == 'alpha'} for team in TEAMS]
         }, True)
     # Upstream PyYAML expects a datetime value, which quoted JSON cannot express.
     config = json.loads(config_path.read_text())
+    for team, item in zip(TEAMS, config['teams']):
+        item['ip'] = TEAM_IPS[team]
+    write_json(config_path, config, True)
     lines = ['game:']
     for key, value in config['game'].items():
         lines.append('  %s: %s' % (key, value if key == 'start_time' else json.dumps(value)))
@@ -187,11 +210,14 @@ def generate_compose(credentials, public_domain=None, edge_network='vakuum-space
     nginx += (' server { listen 8081; client_max_body_size 24m; location / { set $backend panel:8080; '
               'proxy_pass http://$backend; proxy_http_version 1.1; proxy_set_header Host $http_host; '
               'proxy_buffering off; proxy_read_timeout 3600s; } }\n')
+    if (STATE / 'primary.json').exists():
+        nginx += (' server { listen 8082; client_max_body_size 24m; location / { set $backend adkit:8080; '
+                  'proxy_pass http://$backend; proxy_http_version 1.1; proxy_buffering off; } }\n')
     proxy_routes = []
     for index, team in enumerate(TEAMS if public_domain else ('alpha',)):
         for name, port in PORTS.items():
             listener = port + index * 1000
-            nginx += (' server { listen %d; location / { set $backend team-%s:%d; '
+            nginx += (' server { listen %d; location /debug/ { return 404; } location / { set $backend team-%s:%d; '
                       'proxy_pass http://$backend; } }\n') % (listener, team, port)
             proxy_routes.append((team, name, listener))
     nginx += '}\n'
@@ -201,7 +227,8 @@ def generate_compose(credentials, public_domain=None, edge_network='vakuum-space
                                    ['127.0.0.1:%d:%d' % (10000 + port, port) for port in PORTS.values()],
                           'restart': 'unless-stopped', 'volumes': [str(STATE / 'nginx.conf') + ':/etc/nginx/nginx.conf:ro',
                           str(UPSTREAM / 'front' / 'dist') + ':/var/www/front:ro']}
-    networks = {'default': {'internal': True}, 'edge': {}}
+    networks = {'default': {'internal': True}, 'edge': {},
+                'game': {'internal': True, 'ipam': {'config': [{'subnet': GAME_SUBNET}]}}}
     if public_domain:
         services['panel']['command'] += ['--trust-proxy', '--secure-cookies']
         services['nginx']['ports'] = []
@@ -224,6 +251,8 @@ def generate_compose(credentials, public_domain=None, edge_network='vakuum-space
                          for team, name, _ in proxy_routes]})
     for team in TEAMS:
         services['team-' + team] = {**app, 'command': ['python3', '-m', 'lab.service'],
+            'environment': {'ADKIT_TRAINING_DEBUG': '1'},
+            'networks': {'default': {}, 'game': {'ipv4_address': TEAM_IPS[team]}},
             'volumes': [str(STATE / 'teams' / team / 'source') + ':/services:ro',
                         str(STATE / 'teams' / team / 'data') + ':/data']}
     services['agent'] = {**app, 'network_mode': 'service:team-alpha', 'depends_on': ['team-alpha', 'panel'],
@@ -231,15 +260,27 @@ def generate_compose(credentials, public_domain=None, edge_network='vakuum-space
                     str(STATE / 'agent.json') + ':/config/agent.json:ro',
                     str(STATE / 'patch-policy.json') + ':/config/patch-policy.json:ro',
                     str(STATE / 'backups') + ':/backups'],
-        'environment': {'ADKIT_CONFIG': '/config/agent.json', 'ADKIT_BACKUPS': '/backups',
+        'environment': {'ADKIT_CONFIG': '/config/agent.json', 'ADKIT_BACKUPS':
+                        '/backups/primary' if (STATE / 'primary.json').exists() else '/backups',
                         'ADKIT_PATCH_POLICY': '/config/patch-policy.json'},
-        'command': ['python3', '-m', 'adkit.agent', 'run', '--forcad', 'http://nginx']}
+        'command': ['python3', '-m', 'adkit.agent', 'run', '--forcad', 'http://nginx', '--scan-interval', '60']}
+    services['celery']['networks'] = ['default', 'game']
+    # Independent solo processes do not share the legacy PostgreSQL pool.
+    # One worker cannot keep up with all checker chains in a 30-second round.
+    services['celery']['deploy'] = {'replicas': 4}
+    (STATE / 'farm-state').mkdir(exist_ok=True)
+    services['farm'] = {**app, 'depends_on': ['panel', 'nginx'], 'networks': ['default', 'game'],
+        'volumes': [str(STATE / 'farm.json') + ':/config/farm.json:ro',
+                    str(STATE / 'farm-state') + ':/state'],
+        'environment': {'ADKIT_CONFIG': '/config/farm.json', 'ADKIT_FARM_STATE':
+                        '/state/primary-state.json' if (STATE / 'primary.json').exists() else '/state/state.json'},
+        'command': ['python3', '-m', 'adkit.farm', 'run', '--poll', '3']}
     (STATE / 'backups').mkdir(exist_ok=True)
     policy_file = STATE / 'patch-policy.json'
     if not policy_file.exists():
-        write_json(policy_file, {'services': {name: {'root': '/services/' + name,
-            'health': {'url': 'http://127.0.0.1:%d/health' % port, 'status': 200, 'attempts': 5}}
-            for name, port in PORTS.items()}}, True)
+        from lab.record_check import profile
+        write_json(policy_file, {'require_record_check': True, 'services': {
+            name: profile(name, port) for name, port in PORTS.items()}}, True)
     # Compose interpolation must preserve the environment expansion for the Redis shell.
     services['redis']['command'][-1] = 'exec redis-server --requirepass "$$REDIS_PASSWORD"'
     write_json(STATE / 'compose.json', {'services': services, 'networks': networks,
@@ -272,9 +313,39 @@ def scan():
                 '--service', name, '--push')
 
 
+def connect_farm():
+    """Synchronize training team IPs and the real Alpha submission token without printing it."""
+    from adkit.server import logic
+    from adkit.server.db import DB
+    script = '''import json
+from lib import storage
+teams = sorted(storage.teams.get_all_teams(), key=lambda t: t.id)
+addresses = %r
+token = None
+for team, address in zip(teams, addresses):
+    team.ip = address
+    storage.teams.update_team(team)
+    if address == addresses[0]: token = team.token
+print(json.dumps({'token': token}))
+''' % list(TEAM_IPS.values())
+    result = compose('exec', '-T', 'client-api', 'python3', '-c', script, capture=True)
+    token = json.loads(result.stdout)['token']
+    if not token:
+        raise RuntimeError('Alpha submission token not found')
+    db = DB(STATE / 'panel' / 'adkit.db')
+    logic.update_settings(db, {'team_token': token, 'submit_mode': 'forcad',
+                              'submit_url': 'http://nginx/flags/'}, 'lab')
+    db.con().close()
+    print('Farm connected: Alpha token configured, Bravo and Charlie allowed.')
+
+
 def public_urls():
     path = STATE / 'public.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    urls = json.loads(path.read_text()) if path.exists() else {}
+    primary = STATE / 'primary.json'
+    if primary.exists():
+        urls['panel'] = json.loads(primary.read_text())['panel']
+    return urls
 
 
 def status():
@@ -298,7 +369,7 @@ def fault(team, service, mode):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['up', 'prepare', 'status', 'down', 'logs', 'scan', 'fault', 'recover', 'verify'])
+    parser.add_argument('action', choices=['up', 'prepare', 'connect-farm', 'status', 'down', 'logs', 'scan', 'fault', 'recover', 'verify'])
     parser.add_argument('--team', choices=TEAMS, default='alpha')
     parser.add_argument('--service', choices=list(PORTS), default='notes')
     parser.add_argument('--mode', choices=['unavailable', 'degraded', 'corrupt'], default='unavailable')
@@ -311,6 +382,7 @@ def main(argv=None):
             compose('build', 'panel', 'initializer')
             compose('up', '-d', '--no-build')
             wait_ready()
+            connect_farm()
             scan()
             status()
     elif args.action == 'status':
@@ -321,6 +393,8 @@ def main(argv=None):
         compose('logs', '--tail', '50')
     elif args.action == 'scan':
         scan()
+    elif args.action == 'connect-farm':
+        connect_farm()
     elif args.action in ('fault', 'recover'):
         fault(args.team, args.service, args.mode if args.action == 'fault' else 'normal')
     elif args.action == 'verify':

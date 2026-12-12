@@ -88,6 +88,7 @@ def overview(h):
         'online': db.all('SELECT name, color, last_seen FROM users WHERE last_seen > ? ORDER BY name', (now() - 300,)),
         'activity': db.all('SELECT * FROM activity ORDER BY id DESC LIMIT 40'),
         'settings': logic.settings(db, 'browser'),
+        'farm': observability.optional_status(db),
         'now': now(),
     }
 
@@ -182,6 +183,28 @@ def sla_export(h):
 def diagnostics(h):
     incident_response.retire_expired(h.app.db)
     return observability.diagnostics(h.app.db)
+
+
+@route('GET', '/api/farm')
+def farm_status(h):
+    return observability.farm_status(h.app.db)
+
+
+@route('POST', '/agent/scans', 'vulnbox')
+def scan_report(h):
+    data = h.body()
+    service = h.app.db.one('SELECT id FROM services WHERE name=?', (str(data.get('service', '')),))
+    if not service:
+        raise ValueError('сервис не найден')
+    status = data.get('status')
+    if status not in ('completed', 'partial', 'error'):
+        raise ValueError('неверный статус сканирования')
+    report = {'service': str(data['service']), 'status': status, 'ts': now(),
+              'findings': max(0, int(data.get('findings') or 0)),
+              'error': str(data.get('error', ''))[:300], 'agent_id': h.agent['id']}
+    h.app.db.set_game('scan:%d' % service['id'], report)
+    h.publish('scans')
+    return {'ok': True}
 
 
 @route('GET', '/api/diagnostics/export.json')

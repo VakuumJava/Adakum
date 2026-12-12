@@ -1,13 +1,13 @@
 {
  "$schema": "uimixes-design-brief-1",
  "created": "2026-12-11T15:44:22+00:00",
- "updated": "2026-12-11T15:44:31+00:00",
+ "updated": "2026-12-11T19:22:15+00:00",
  "answers": {
   "job": "Existing adkit defensive dashboard and a local ForcAD training lab for a beginner CTF team",
   "surface": "dashboard",
   "stack": "vanilla HTML/CSS",
   "copy": "short factual labels only, no marketing sentences",
-  "screens": "Overview freshness; service configuration; reliable agent token issuance; local lab status and guide",
+  "screens": "Existing screens plus Farm: live agent state, automatic scanning, allowed targets, per-round runs, accepted flags and pause/resume",
   "elements": [
    "tables and rows",
    "forms and fields",
@@ -30,7 +30,7 @@
    "Russian only — no translation layer"
   ],
   "fonts": "Preserve system UI and monospace fonts with Cyrillic support",
-  "nav": "Preserve sidebar, collapse on phones, existing twelve destinations",
+  "nav": "Preserve sidebar with mobile inline disclosure, including Farm; Escape closes mobile navigation",
   "density": "regular (44px rows)",
   "states": [
    "hover / focus / active",
@@ -44,7 +44,7 @@
   "seo": "no — behind auth or internal",
   "motion3d": "no, CSS motion only",
   "references": "S4DFarm and DestructiveFarm user references; existing adkit UI",
-  "constraints": "Preserve established brand and stack; user permits autonomous artistic choices; local lab, localhost published ports; no automated exploitation improvements",
+  "constraints": "Preserve established brand and stack. User explicitly requests automatic scanning and attacking CTF farm on primary ad.vakuum.cc; live tests scoped to internal training teams.",
   "style": "dark-mode"
  },
  "skipped": [],
@@ -255,6 +255,18 @@
    "at": "2026-12-11T15:44:31+00:00",
    "id": "style",
    "value": "dark-mode",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T19:11:43+00:00",
+   "id": "screens",
+   "value": "Existing screens plus Farm: live agent state, automatic scanning, allowed targets, per-round runs, accepted flags and pause/resume",
+   "by": "agent"
+  },
+  {
+   "at": "2026-12-11T19:22:15+00:00",
+   "id": "constraints",
+   "value": "Preserve established brand and stack. User explicitly requests automatic scanning and attacking CTF farm on primary ad.vakuum.cc; live tests scoped to internal training teams.",
    "by": "agent"
   }
  ],

@@ -1,0 +1,87 @@
+{
+  "checked_at": "2026-12-11T19:35:48.451Z",
+  "panel": "https://ad.vakuum.cc",
+  "state": "ready",
+  "round": 168,
+  "targets": [
+    {
+      "name": "Charlie",
+      "ip": "172.30.77.13"
+    },
+    {
+      "name": "Bravo",
+      "ip": "172.30.77.12"
+    }
+  ],
+  "exploits_enabled": 3,
+  "online_agents": 1,
+  "last_report": {
+    "round": 167,
+    "ts": 1797017732.1335042,
+    "runs": 6,
+    "flags": 6,
+    "accepted": 6,
+    "agent_id": 5
+  },
+  "flag_statuses": {
+    "accepted": 120,
+    "old": 177
+  },
+  "scans": [
+    {
+      "service": "notes",
+      "status": "completed",
+      "findings": 0,
+      "ts": 1797017708.3355174
+    },
+    {
+      "service": "tasks",
+      "status": "completed",
+      "findings": 1,
+      "ts": 1797017708.5059257
+    },
+    {
+      "service": "vault",
+      "status": "completed",
+      "findings": 1,
+      "ts": 1797017708.6903486
+    }
+  ],
+  "tests": {
+    "total": 149,
+    "passed": 149
+  },
+  "browser": {
+    "widths": [
+      320,
+      375,
+      768,
+      1024,
+      1280,
+      1440
+    ],
+    "overflow": false,
+    "mobile_escape_focus": true,
+    "pause_report": {
+      "round": 148,
+      "runs": 0
+    },
+    "resume_verified": true,
+    "offline_retry_verified": true,
+    "lighthouse_accessibility": 100,
+    "lighthouse_best_practices": 100
+  },
+  "final_check": {
+    "round": 172,
+    "accepted_flags": 150,
+    "farm_state": "ready",
+    "autoattacks_enabled": true,
+    "runs_in_round": 6,
+    "accepted_in_round": 6,
+    "scan_services_completed": 3,
+    "diagnostic_warnings": 0,
+    "our_services_up": 3,
+    "console_errors_after_reload": 0,
+    "live_verification_finished": 1797017876.30334
+  }
+}

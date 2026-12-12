@@ -100,7 +100,7 @@ python3 -m adkit.agent.patchcheck --service notes --health --json
 переданы самому процессу агента.
 
 ```bash
-python3 -m adkit.agent run --sync-interval 15 --health-interval 20
+python3 -m adkit.agent run --scan-interval 0 --sync-interval 15 --health-interval 20
 ```
 
 Если панель ещё не получает вердикты ForcAD, добавьте к этой команде

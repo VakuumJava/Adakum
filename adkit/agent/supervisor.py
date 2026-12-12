@@ -140,6 +140,30 @@ def game_loop(panel, forcad_url, interval, stop):
         stop.wait(interval)
 
 
+def scan_loop(panel, interval, stop, tools=()):
+    """Scan registered local roots on startup and periodically, independently of patches."""
+    from argparse import Namespace
+    from . import cli
+    while not stop.is_set():
+        for service in _services(panel):
+            if stop.is_set():
+                break
+            root = service.get('path')
+            if not root:
+                continue
+            try:
+                cli.cmd_scan(Namespace(path=root, service=service['name'], kind=service.get('kind', 'web'),
+                    exclude=[], tool=list(tools), codeql=False, out=None, show=0, push=True), panel=panel)
+            except Exception as exc:
+                _log('автоскан %s: %s' % (service['name'], type(exc).__name__))
+                try:
+                    panel.post('/agent/scans', {'service': service['name'], 'status': 'error',
+                        'error': str(exc)[:300], 'findings': 0, 'tools': []})
+                except P.PanelError:
+                    pass
+        stop.wait(interval)
+
+
 def capture_loop(panel, iface, ports, rotate, stop, workdir=None, monitor=None):
     """tcpdump с ротацией по времени; завершённые файлы разбираем и шлём как атаки, потом удаляем."""
     from . import traffic
@@ -207,17 +231,22 @@ def _guard_loop(target, args, stop):
             break
 
 
-def run(forcad_url=None, iface=None, ports=(), rotate=30, sync_interval=15, health_interval=20, game_interval=20):
+def run(forcad_url=None, iface=None, ports=(), rotate=30, sync_interval=15, health_interval=20, game_interval=20,
+        scan_interval=300, scan_tools=()):
     if min(health_interval, sync_interval, game_interval) < 1:
         raise ValueError('интервал опроса должен быть положительным')
     if iface and rotate < 1:
         raise ValueError('интервал обновления мониторинга должен быть положительным')
+    if scan_interval < 0:
+        raise ValueError('интервал автоскана должен быть неотрицательным')
     panel = P.Panel()
     panel.post('/agent/hello', {'role': 'supervisor', 'host': os.uname().nodename})
     stop = threading.Event()
     monitor = Monitor(bool(iface), rotate)
     loops = [(sync_loop, (panel, sync_interval, stop)), (health_loop, (panel, health_interval, stop)),
              (monitor.run, (panel, stop, _log))]
+    if scan_interval:
+        loops.append((scan_loop, (panel, scan_interval, stop, scan_tools)))
     if forcad_url:
         loops.append((game_loop, (panel, forcad_url, game_interval, stop)))
     if iface:

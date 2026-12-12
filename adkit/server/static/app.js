@@ -22,13 +22,16 @@
     own: 'свой', dup: 'повтор', invalid: 'неверный', error: 'ошибка', manual: 'вручную' };
   const NAV = { overview: 'overview', services: 'services', service: 'services', findings: 'findings', finding: 'findings',
     patches: 'patches', patch: 'patches', attacks: 'attacks', attack: 'attacks', exploits: 'exploits',
-    exploit: 'exploits', flags: 'flags', board: 'board', chat: 'chat', sla: 'sla', team: 'team', help: 'help', ops: 'ops' };
+    exploit: 'exploits', flags: 'flags', board: 'board', chat: 'chat', sla: 'sla', team: 'team', help: 'help', ops: 'ops', farm: 'farm' };
   const CRUMBS = { overview: 'Обзор', services: 'Сервисы', service: 'Сервисы / карточка', findings: 'Находки',
     finding: 'Находки / карточка', patches: 'Патчи', patch: 'Патч', attacks: 'Атаки на нас',
     attack: 'Атаки / группа', exploits: 'Эксплойты', exploit: 'Эксплойты / редактор', flags: 'Флаги',
-    board: 'Табло', chat: 'Чат команды', sla: 'SLA', team: 'Команда', help: 'Помощь', ops: 'Диагностика' };
+    board: 'Табло', chat: 'Чат команды', sla: 'SLA', team: 'Команда', help: 'Помощь', ops: 'Диагностика', farm: 'Ферма' };
   const VIEWS = { overview, services, service, findings, finding, patches, patch, attacks, attack,
-    exploits, exploit, flags, board, chat, sla, team, help, ops };
+    exploits, exploit, flags, board, chat, sla, team, help, ops, farm };
+  const FARM_STATE = { ready: 'Автоатаки включены', missing: 'Ферма не подключена', offline: 'Ферма не на связи',
+    paused: 'Автоатаки на паузе', waiting_game: 'Ожидаем актуальное табло', no_targets: 'Нет разрешённых целей',
+    no_exploits: 'Нет включённых эксплойтов', unconfigured: 'Не настроена сдача флагов' };
 
   // ------------------------------------------------------------ DOM
   function el(tag, attrs, ...kids) {
@@ -160,7 +163,8 @@
         attacks: ['attacks', 'monitor', 'settings', 'agents'], attack: ['attacks', 'patches', 'settings', 'agents'],
         exploits: ['exploits', 'testjobs'], exploit: ['testjobs', 'exploits'], flags: ['flags'],
         board: ['game'], team: ['settings', 'activity', 'notes', 'agents'], sla: ['game', 'sla'],
-        ops: ['game', 'health', 'agents', 'patches', 'monitor', 'attacks', 'settings'] };
+        farm: ['farm', 'scans', 'game', 'settings', 'exploits', 'flags', 'agents'],
+        ops: ['farm', 'scans', 'game', 'health', 'agents', 'patches', 'monitor', 'attacks', 'settings'] };
       if ((names[current] || []).includes(msg.kind)) refresh(true);
     };
   }
@@ -267,7 +271,7 @@
   setNavigation(!window.matchMedia('(max-width: 860px)').matches);
   window.matchMedia('(max-width: 860px)').addEventListener('change', (ev) => setNavigation(!ev.matches));
   setInterval(updateRound, 15000);
-  setInterval(() => { if (S.user && ['sla', 'ops', 'patch', 'patches', 'attacks', 'attack'].includes(parseHash().name)) refresh(true); }, 15000);
+  setInterval(() => { if (S.user && ['sla', 'ops', 'farm', 'patch', 'patches', 'attacks', 'attack'].includes(parseHash().name)) refresh(true); }, 15000);
 
   function healthCell(h) {
     if (!h) return el('span', { class: 'muted', text: 'нет проверки' });
@@ -304,6 +308,7 @@
       el('div', {}, el('h1', { text: 'Обзор' }), el('div', { class: 'muted', text: 'Состояние нашей команды и история проверок' })),
       el('div', { class: 'session-strip' },
         el('span', { text: o.settings.our_name || 'Команда ещё не настроена' }),
+        el('a', { href: '#/farm', text: FARM_STATE[o.farm.state] || 'Ферма' }),
         el('span', { class: 'muted', text: 'Агенты на связи: ' + (o.agents || []).filter((a) => o.now - a.last_seen < 60).length + ' / ' + (o.agents || []).length }),
         el('a', { href: '#/ops', text: 'Диагностика подключения' })),
       el('div', { class: 'grid overview-metrics' },
@@ -333,6 +338,64 @@
       }
       return node;
     }));
+  }
+
+  async function farm() {
+    const f = await GET('/api/farm');
+    const hint = {
+      missing: 'Выдайте токен типа «ферма» в разделе «Команда» и запустите adkit-farm run.',
+      offline: 'Проверьте процесс adkit-farm и доступ к панели.',
+      waiting_game: 'Агент должен получать свежие раунды ForcAD.',
+      no_targets: 'Проверьте игровые подсети и адрес нашей команды в настройках.',
+      no_exploits: 'Добавьте и включите проверенный эксплойт.',
+      unconfigured: 'Укажите адрес сдачи и токен команды в настройках игры.',
+      paused: 'Новые автоматические прогоны остановлены. Начатый прогон завершится; очередь флагов продолжает сдаваться.',
+      ready: 'Включённые эксплойты выполняются при смене раунда. Своя команда исключена из целей.'
+    };
+    const last = f.last_report;
+    const toggle = el('button', { class: 'btn ' + (f.enabled ? '' : 'primary'), type: 'button',
+      text: f.enabled ? 'Приостановить автоатаки' : 'Включить автоатаки', onclick: async () => {
+        toggle.disabled = true;
+        try { await PATCHM('/api/settings', { farm_enabled: f.enabled ? '0' : '1' }); await refresh(); }
+        catch (e) { toast(e.message, true); toggle.disabled = false; }
+      } });
+    const metric = (label, value, href) => el('div', { class: 'farm-metric' },
+      el('strong', { text: String(value) }), href ? el('a', { href, text: label }) : el('span', { text: label }));
+    return el('div', { class: 'grid' },
+      el('div', { class: 'row spread' }, el('div', {}, el('h1', { text: 'Ферма' }),
+        el('p', { class: 'muted', text: 'Автоскан → эксплойты → цели → флаги' })), toggle),
+      el('section', { class: 'farm-status', 'aria-label': 'Состояние фермы' },
+        el('strong', { class: f.state === 'ready' ? 'st-ok' : 'st-warn', text: FARM_STATE[f.state] }),
+        el('p', { text: hint[f.state] }),
+        el('div', { class: 'row' }, el('span', { class: 'muted', text: last ?
+          'Последний отчёт: раунд ' + last.round + ' · ' + ago(last.ts) : 'Отчётов фермы пока нет' }),
+          el('a', { href: '#/team', text: 'Настройки подключения' }))),
+      el('div', { class: 'farm-metrics' },
+        metric('агентов на связи', f.agents.filter(a => a.online).length),
+        metric('целей', f.targets.length), metric('эксплойтов включено', f.exploits_enabled, '#/exploits'),
+        metric('флагов принято', f.flags.by_status.accepted || 0, '#/flags')),
+      el('section', { class: 'farm-runs' }, el('h2', { text: 'Последние 12 прогонов' }), f.runs.length ?
+        table(['Раунд', 'Эксплойт', 'Цель', 'Флаги', 'Время', 'Результат'], f.runs.slice(0, 12).map(r => [
+          String(r.round), el('a', { href: '#/exploit/' + r.exploit_id, text: r.name || '#' + r.exploit_id }),
+          el('span', { class: 'mono', text: r.team_ip }), String(r.flags), Number(r.duration).toFixed(2) + ' с',
+          el('span', { class: r.ok ? 'st-ok' : 'st-bad', text: r.ok ? 'Выполнен' : r.error || 'Ошибка' })])) :
+        el('div', { class: 'empty', text: 'Прогонов пока нет. После подключения и включения эксплойтов здесь появится результат каждого раунда.' })),
+      el('div', { class: 'grid g2' },
+        el('section', {}, el('h2', { text: 'Автоскан наших сервисов' }), f.scans.length ?
+          table(['Сервис', 'Последний скан', 'Находки', 'Результат'], f.scans.map(s => [s.service, ago(s.ts), String(s.findings),
+            el('span', { class: s.status === 'completed' && f.generated_at - s.ts < 900 ? 'st-ok' : 'st-warn',
+              text: s.status === 'error' ? s.error || 'Ошибка' : s.status === 'partial' ? 'Частично' :
+                f.generated_at - s.ts >= 900 ? 'Данные устарели' : 'Завершён' })])) :
+          el('div', { class: 'empty', text: 'Нет отчётов сканирования. Укажите каталоги сервисов; агент проверяет их автоматически.' }),
+          el('p', {}, el('a', { href: '#/findings', text: 'Открыть находки и исправления' }))),
+        el('section', {}, el('h2', { text: 'Разрешённые цели' }), f.targets.length ?
+          table(['Команда', 'IP'], f.targets.map(t => [t.name, el('span', { class: 'mono', text: t.ip })])) :
+          el('div', { class: 'empty', text: 'В текущем табло нет соперников из разрешённых подсетей.' }),
+          el('p', { class: 'muted small', text: 'Сдача флагов: ' + (f.submission_configured ? 'настроена' : 'требует настройки') }))),
+      el('section', {}, el('h2', { text: 'Агенты фермы' }), f.agents.length ?
+        table(['Имя', 'Связь', 'Последний запрос'], f.agents.map(a => [a.name,
+          el('span', { class: a.online ? 'st-ok' : 'st-warn', text: a.online ? 'На связи' : 'Нет связи' }), ago(a.last_seen)])) :
+        el('div', { class: 'empty' }, 'Агентов нет. ', el('a', { href: '#/team', text: 'Выдать токен фермы' }))));
   }
 
   // ------------------------------------------------------------ сервисы
@@ -1372,7 +1435,7 @@
     const agentRows = table(['Агент', 'Тип', 'Был на связи'], agents.filter((a) => !a.revoked).map((a) => [
       a.name, a.kind, ago(a.last_seen)]));
     const kindSel = el('select', { id: 'agentKind' }, el('option', { value: 'vulnbox', text: 'вулнбокс (патчи, скан, атаки)' }),
-      el('option', { value: 'farm', text: 'опрос ForcAD (SLA)' }));
+      el('option', { value: 'farm', text: 'ферма (автоатаки и сдача флагов)' }));
     const agentName = el('input', { id: 'agentName', placeholder: 'например, vulnbox-1' });
     const tokenText = el('textarea', { id: 'agentToken', readonly: true, rows: '3', 'aria-label': 'Выданный токен агента' });
     tokenText.value = S.issuedToken ? S.issuedToken.token : '';

@@ -29,6 +29,9 @@ SETTINGS = {
     'skip_down': ('1', True, True),
     'farm_workers': ('32', True, True),
     'farm_timeout': ('30', True, True),
+    'farm_enabled': ('1', True, True),
+    'netscan_enabled': ('0', True, True),
+    'netscan_ports': ('22,80,443,8000,8080,5000,3000,9000', True, True),
     'server_poll': ('0', True, False),
     'auto_revert': ('0', True, False),
 }
@@ -64,10 +67,19 @@ def update_settings(db, values, user, checker_version=None):
         if key == 'allowed_cidrs':
             for part in value.replace(',', ' ').split():
                 ipaddress.ip_network(part, strict=False)
+        if key == 'netscan_ports':
+            try:
+                ports = {int(part) for part in value.replace(' ', ',').split(',') if part.strip()}
+            except ValueError:
+                raise ValueError('netscan_ports: список портов через запятую')
+            if not ports or len(ports) > 32 or any(not 1 <= port <= 65535 for port in ports):
+                raise ValueError('netscan_ports: от 1 до 32 портов в диапазоне 1..65535')
         if key == 'flag_regex':
             import re
             re.compile(value)
-        limits = {'round_time': (1, 86400), 'auto_revert': (0, 1)}
+        limits = {'farm_timeout': (3, 120), 'farm_workers': (1, 64), 'round_time': (1, 86400),
+                  'flag_lifetime': (1, 10000), 'farm_enabled': (0, 1), 'auto_revert': (0, 1),
+                  'netscan_enabled': (0, 1)}
         if key in limits:
             lo, hi = limits[key]
             if not value.isdigit() or not lo <= int(value) <= hi:

@@ -89,14 +89,19 @@ def run_exploit(code, target_ip, timeout, flag_regex, attack_data=None, service=
 def load_state():
     try:
         with open(STATE, encoding='utf-8') as handle:
-            return json.load(handle)
+            state = json.load(handle)
+            if not isinstance(state, dict) or not isinstance(state.get('submitted', {}), dict):
+                raise ValueError('invalid farm state')
+            return state
     except (OSError, ValueError):
         return {'submitted': {}}
 
 
 def save_state(state):
+    os.makedirs(os.path.dirname(os.path.abspath(STATE)), exist_ok=True)
     tmp = STATE + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as handle:
+        os.chmod(tmp, 0o600)
         json.dump(state, handle)
     os.replace(tmp, STATE)
 
@@ -152,8 +157,11 @@ def run_round(panel_cfg, exploits, targets, settings, round_no, workers=16, queu
             flags_out.append(info)
             if status in ('accepted', 'npc', 'old', 'own', 'dup', 'invalid'):
                 known[flag] = status
+    report = {'runs': runs, 'flags': flags_out, 'round': round_no}
+    # Keep the report until the panel acknowledges it, together with deduplication state.
+    state['pending_report'] = report
     save_state(state)
-    return {'runs': runs, 'flags': flags_out, 'round': round_no}
+    return report
 
 
 def submit(settings, flags):

@@ -100,7 +100,7 @@ class PatchDeliveryTests(unittest.TestCase):
             'health': {'url': 'http://127.0.0.1:%d/health' % port, 'monitor': True,
                        'json_equals': {'service': 'notes', 'ok': True}}}}}))
         child = subprocess.Popen(
-            [sys.executable, '-Bu', '-m', 'adkit.agent', 'run',
+            [sys.executable, '-Bu', '-m', 'adkit.agent', 'run', '--scan-interval', '0',
              '--health-interval', '1', '--sync-interval', '1'],
             env=self.agent_env(policy), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         release = self.root.parent / 'release'

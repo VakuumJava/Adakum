@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS incident_jobs(task_id INTEGER PRIMARY KEY, incident_i
 CREATE INDEX IF NOT EXISTS incident_jobs_event ON incident_jobs(incident_id, task_id DESC);
 CREATE TABLE IF NOT EXISTS exploits(id INTEGER PRIMARY KEY, name TEXT UNIQUE, service TEXT DEFAULT '',
     author TEXT DEFAULT '', filename TEXT, code BLOB, sha TEXT, enabled INTEGER DEFAULT 0,
-    timeout INTEGER DEFAULT 30, notes TEXT DEFAULT '', created REAL, updated REAL);
+    timeout INTEGER DEFAULT 30, notes TEXT DEFAULT '', created REAL, updated REAL,
+    cve TEXT DEFAULT '', tags TEXT DEFAULT '', vuln_class TEXT DEFAULT '', source TEXT DEFAULT 'custom');
 CREATE TABLE IF NOT EXISTS runs(exploit_id INTEGER, team_ip TEXT, round INTEGER, flags INTEGER,
     ok INTEGER, error TEXT, duration REAL, ts REAL, PRIMARY KEY(exploit_id, team_ip, round));
 CREATE TABLE IF NOT EXISTS flags(flag TEXT PRIMARY KEY, exploit_id INTEGER, team_ip TEXT, service TEXT,
@@ -68,6 +69,9 @@ CREATE INDEX IF NOT EXISTS flags_created ON flags(created);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, ts REAL, user TEXT, color TEXT, text TEXT);
 CREATE INDEX IF NOT EXISTS messages_id ON messages(id);
 CREATE TABLE IF NOT EXISTS testjobs(id INTEGER PRIMARY KEY, exploit_id INTEGER, target_ip TEXT, status TEXT DEFAULT 'pending', flags INTEGER DEFAULT 0, result TEXT DEFAULT '', user TEXT, created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS netscan(team_ip TEXT NOT NULL, round INTEGER NOT NULL, port INTEGER NOT NULL,
+    proto TEXT DEFAULT 'tcp', service TEXT DEFAULT '', product TEXT DEFAULT '', version TEXT DEFAULT '',
+    ts REAL, PRIMARY KEY(team_ip, round, port));
 CREATE TABLE IF NOT EXISTS game(key TEXT PRIMARY KEY, value TEXT, updated REAL);
 CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, ts REAL, user TEXT, kind TEXT, text TEXT,
     ref TEXT DEFAULT '', level TEXT DEFAULT 'info');
@@ -125,6 +129,18 @@ class DB:
         self.local = threading.local()
         self.lock = threading.RLock()
         self.con().executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self):
+        """Добавляет колонки каталога эксплойтов в базы, созданные до них (идемпотентно)."""
+        con = self.con()
+        have = {row[1] for row in con.execute('PRAGMA table_info(exploits)')}
+        for column, ddl in (('cve', "TEXT DEFAULT ''"), ('tags', "TEXT DEFAULT ''"),
+                            ('vuln_class', "TEXT DEFAULT ''"), ('source', "TEXT DEFAULT 'custom'")):
+            if column not in have:
+                con.execute('ALTER TABLE exploits ADD COLUMN %s %s' % (column, ddl))
+        con.execute('CREATE INDEX IF NOT EXISTS exploits_service ON exploits(service)')
+        con.execute('CREATE INDEX IF NOT EXISTS exploits_cve ON exploits(cve)')
 
     def con(self):
         con = getattr(self.local, 'con', None)

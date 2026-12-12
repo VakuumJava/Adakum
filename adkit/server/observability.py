@@ -10,6 +10,56 @@ VERDICTS = (101, 102, 103, 104)
 FAILURES = patch_review.FAILURES
 
 
+def farm_status(db):
+    stamp = now()
+    cfg = settings(db)
+    agents = db.all("SELECT id, name, last_seen FROM agents WHERE kind='farm' AND revoked=0 ORDER BY id")
+    threshold = max(90, int(cfg['farm_timeout']) + 60)
+    for agent in agents:
+        agent['online'] = bool(agent['last_seen']) and stamp - agent['last_seen'] <= threshold
+    our_ip = cfg['our_ip'] or (db.game('our_team') or {}).get('ip')
+    teams = [t for t in db.game('teams', []) if t.get('ip') and t.get('active', True)
+             and t.get('kind') != 'npc' and t.get('ip') != our_ip and t.get('name') != cfg['our_name']
+             and logic.allowed(db, t['ip'])]
+    enabled = db.value('SELECT COUNT(*) FROM exploits WHERE enabled=1', default=0)
+    mode = cfg['submit_mode']
+    submission = (bool(cfg['submit_url'] or cfg['forcad_url']) and bool(cfg['team_token']) if mode in ('forcad', 'http')
+                  else bool(cfg['submit_addr']) if mode == 'tcp' else bool(cfg['submit_command']))
+    game = freshness(db, stamp)
+    active = cfg['farm_enabled'] == '1'
+    state = ('missing' if not agents else 'offline' if not any(a['online'] for a in agents) else
+             'paused' if not active else 'waiting_game' if game['state'] != 'ok' else
+             'no_targets' if not teams else 'no_exploits' if not enabled else
+             'unconfigured' if not submission else 'ready')
+    scans = [db.game('scan:%d' % s['id']) for s in db.all('SELECT id FROM services')]
+    return {'state': state, 'enabled': active, 'agents': agents, 'targets': [
+        {'name': t.get('name'), 'ip': t['ip']} for t in teams], 'exploits_enabled': enabled,
+        'submission_configured': submission, 'game': game, 'last_report': db.game('farm_report'),
+        'flags': logic.flag_stats(db), 'scans': [s for s in scans if s],
+        'runs': db.all('SELECT r.*, e.name FROM runs r LEFT JOIN exploits e ON e.id=r.exploit_id '
+                       'ORDER BY r.ts DESC, r.exploit_id, r.team_ip LIMIT 50'), 'generated_at': stamp}
+
+
+def optional_status(db):
+    """Keep optional telemetry failures out of the service dashboard."""
+    if db.meta('s.farm_enabled') == '0':
+        return {'state': 'paused', 'enabled': False}
+    try:
+        return farm_status(db)
+    except (ValueError, TypeError, OverflowError, KeyError):
+        # Older versions stored settings as free text. Do not change
+        # saved values or include their contents in the diagnostic export.
+        return {'state': 'unavailable'}
+
+
+def _recent_scan(db, service_id, stamp):
+    report = db.game('scan:%d' % service_id)
+    if not isinstance(report, dict) or report.get('status') != 'completed':
+        return False
+    ts = report.get('ts')
+    return type(ts) in (float, int) and stamp - 900 <= ts <= stamp
+
+
 def integer(value, default, minimum, maximum, label):
     try:
         result = default if value in ('', None) else int(value)
@@ -165,6 +215,16 @@ def diagnostics(db):
     healthy = working and working == agents_total and monitor['checker_count'] and not (pending or dropped)
     add('traffic-monitor', 'ok' if healthy else 'warn',
         'Мониторинг ответов', detail, '#/attacks')
+    farm = optional_status(db)
+    if farm['state'] == 'unavailable':
+        add('farm', 'warn', 'Ферма', 'Дополнительная статистика недоступна.', '#/team')
+    elif farm.get('enabled') is not False:
+        add('farm', 'ok' if farm['state'] in ('ready', 'paused') else 'warn', 'Ферма',
+            '%s агентов на связи, %s целей, %s включённых эксплойтов.' % (
+                sum(a['online'] for a in farm['agents']), len(farm['targets']), farm['exploits_enabled']), '#/farm')
+    recent_scans = sum(_recent_scan(db, s['id'], stamp) for s in services)
+    add('scans', 'ok' if services and recent_scans == len(services) else 'warn', 'Автоскан',
+        '%s из %s сервисов успешно просканированы за последние 15 минут.' % (recent_scans, len(services)), '#/farm')
     if not services:
         add('services', 'warn', 'Сервисы', 'Добавьте свои сервисы, когда получите игровую машину.', '#/services')
     kinds = {'unknown': 'агент не сообщил о проверках патча', 'stale': 'сведения о проверках патча устарели',
