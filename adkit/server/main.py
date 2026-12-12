@@ -26,6 +26,14 @@ class Panel(ThreadingHTTPServer):
         self.verbose = verbose
         super().__init__(address, Handler)
 
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            # Keep the connection for HTTP keep-alive, then release it before
+            # the worker exits instead of waiting for a cyclic GC pass.
+            self.db.close()
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='adkit-panel', description='Панель команды Attack-Defense')
@@ -55,6 +63,7 @@ def main(argv=None):
     finally:
         server.stopping.set()
         server.server_close()
+        db.close()
     return 0
 
 

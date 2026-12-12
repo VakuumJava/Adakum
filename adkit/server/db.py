@@ -28,16 +28,33 @@ CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY, service_id INTEGER, 
 CREATE TABLE IF NOT EXISTS patches(id INTEGER PRIMARY KEY, service_id INTEGER, finding_id INTEGER,
     title TEXT, author TEXT, diff TEXT, files TEXT, status TEXT DEFAULT 'draft', result TEXT DEFAULT '',
     created REAL, updated REAL, applied_at REAL, applied_round INTEGER, suspect TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS patches_service ON patches(service_id, status);
 CREATE TABLE IF NOT EXISTS sources(service_id INTEGER, path TEXT, content TEXT, sha TEXT, updated REAL,
     PRIMARY KEY(service_id, path));
 CREATE TABLE IF NOT EXISTS sla(id INTEGER PRIMARY KEY, round INTEGER, service TEXT, status INTEGER,
     message TEXT, source TEXT, ts REAL, UNIQUE(round, service, source));
 CREATE INDEX IF NOT EXISTS sla_service_round ON sla(source, service, round DESC);
 CREATE TABLE IF NOT EXISTS health(service TEXT PRIMARY KEY, ok INTEGER, detail TEXT, latency REAL, ts REAL);
+CREATE TABLE IF NOT EXISTS health_samples(id INTEGER PRIMARY KEY, service_id INTEGER NOT NULL, batch TEXT,
+    ok INTEGER NOT NULL, latency REAL, ts REAL NOT NULL, UNIQUE(service_id, batch));
+CREATE INDEX IF NOT EXISTS health_recent ON health_samples(service_id, id DESC);
 CREATE TABLE IF NOT EXISTS attacks(id INTEGER PRIMARY KEY, signature TEXT UNIQUE, service TEXT,
     endpoint TEXT, vclasses TEXT, rules TEXT, summary TEXT, severity TEXT, first_ts REAL, last_ts REAL,
     count INTEGER DEFAULT 0, flags_out INTEGER DEFAULT 0, sources TEXT DEFAULT '{}', sample TEXT,
     status TEXT DEFAULT 'new', note TEXT DEFAULT '', exploit_id INTEGER);
+CREATE TABLE IF NOT EXISTS traffic_monitor(agent_id INTEGER PRIMARY KEY, state TEXT DEFAULT 'unknown',
+    seen REAL, processed REAL, excluded INTEGER NOT NULL DEFAULT 0,
+    pending INTEGER NOT NULL DEFAULT 0, dropped INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS incident_receipts(id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS incident_receipts_time ON incident_receipts(ts);
+CREATE TABLE IF NOT EXISTS incident_links(incident_id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL,
+    service_id INTEGER, revision TEXT, port INTEGER, proto TEXT NOT NULL, last_live REAL);
+CREATE INDEX IF NOT EXISTS incident_service ON incident_links(service_id, last_live DESC);
+CREATE TABLE IF NOT EXISTS incident_approvals(service_id INTEGER PRIMARY KEY, incident_id INTEGER NOT NULL,
+    patch_id INTEGER UNIQUE NOT NULL, review_id TEXT NOT NULL, approved_by TEXT NOT NULL,
+    approval_id TEXT NOT NULL, armed REAL NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS incident_jobs(task_id INTEGER PRIMARY KEY, incident_id INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS incident_jobs_event ON incident_jobs(incident_id, task_id DESC);
 CREATE TABLE IF NOT EXISTS exploits(id INTEGER PRIMARY KEY, name TEXT UNIQUE, service TEXT DEFAULT '',
     author TEXT DEFAULT '', filename TEXT, code BLOB, sha TEXT, enabled INTEGER DEFAULT 0,
     timeout INTEGER DEFAULT 30, notes TEXT DEFAULT '', created REAL, updated REAL);
@@ -72,6 +89,10 @@ INSERT OR IGNORE INTO activity_search(id, text_folded)
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, ts REAL, user TEXT, service_id INTEGER, text TEXT);
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, target TEXT, kind TEXT, payload TEXT,
     status TEXT DEFAULT 'pending', result TEXT DEFAULT '', created REAL, updated REAL, agent_id INTEGER);
+CREATE INDEX IF NOT EXISTS tasks_delivery ON tasks(target, status, id);
+CREATE TABLE IF NOT EXISTS patch_jobs(task_id INTEGER PRIMARY KEY, patch_id INTEGER NOT NULL,
+    forcad_task TEXT NOT NULL, delivery TEXT NOT NULL UNIQUE, claim TEXT NOT NULL DEFAULT '', started_round INTEGER);
+CREATE INDEX IF NOT EXISTS patch_jobs_patch ON patch_jobs(patch_id, task_id DESC);
 """
 
 # Чек-листы по типу сервиса: что проверить руками и чем закрыть.
@@ -118,6 +139,13 @@ class DB:
             self.local.con = con
         return con
 
+    def close(self):
+        """Release only this worker's connection, without opening a new one."""
+        con = getattr(self.local, 'con', None)
+        if con is not None:
+            del self.local.con
+            con.close()
+
     class _Tx:
         def __init__(self, db):
             self.db = db
@@ -136,7 +164,17 @@ class DB:
         def __exit__(self, kind, value, tb):
             try:
                 if self.con.in_transaction:
-                    self.con.execute('ROLLBACK' if kind else 'COMMIT')
+                    if kind:
+                        self.con.execute('ROLLBACK')
+                    else:
+                        try:
+                            self.con.execute('COMMIT')
+                        except BaseException:
+                            # SQLite may leave the write transaction open on
+                            # a failed commit. Do not strand other workers.
+                            if self.con.in_transaction:
+                                self.con.execute('ROLLBACK')
+                            raise
             finally:
                 self.db.lock.release()
             return False

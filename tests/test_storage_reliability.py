@@ -10,6 +10,55 @@ from adkit.server.observability import journal
 
 
 class StorageReliabilityTests(unittest.TestCase):
+    def test_failed_commit_releases_sqlite_write_transaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = DB(Path(directory) / 'panel.db')
+            try:
+                con = db.con()
+                con.executescript('PRAGMA foreign_keys=ON; CREATE TABLE parent(id INTEGER PRIMARY KEY);'
+                                  'CREATE TABLE child(pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);')
+                with self.assertRaises(sqlite3.IntegrityError):
+                    with db.write() as writer:
+                        writer.execute('INSERT INTO child VALUES(42)')
+                        writer.execute("INSERT INTO meta VALUES('unfinished','yes')")
+                        self.assertTrue(writer.in_transaction)
+                self.assertFalse(con.in_transaction)
+                self.assertIsNone(db.meta('unfinished'))
+                db.set_meta('ready', 'yes')
+                self.assertEqual(db.meta('ready'), 'yes')
+                self.assertEqual(db.value('PRAGMA integrity_check'), 'ok')
+            finally:
+                db.close()
+
+    def test_closing_thread_connection_does_not_close_other_workers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = DB(Path(directory) / 'panel.db')
+            main = db.con()
+            connections = []
+
+            def worker():
+                connections.append(db.con())
+                db.close()
+                db.close()
+                db.set_meta('worker', 'reconnected')
+                connections.append(db.con())
+                db.close()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join(3)
+            try:
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(len(connections), 2)
+                self.assertIsNot(connections[0], connections[1])
+                self.assertIs(db.con(), main)
+                self.assertEqual(db.meta('worker'), 'reconnected')
+                for old in connections:
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        old.execute('SELECT 1')
+            finally:
+                db.close()
+
     def test_failed_begin_does_not_block_next_thread_forever(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'panel.db'

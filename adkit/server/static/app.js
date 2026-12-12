@@ -1,7 +1,8 @@
 /* adkit: панель защиты команды. Без сторонних библиотек; весь текст выводится через textContent. */
 (() => {
   'use strict';
-  const S = { csrf: '', user: null, es: null, toastTimer: null, issuedToken: null, refreshSeq: 0 };
+  const S = { csrf: '', user: null, es: null, toastTimer: null, issuedToken: null, refreshSeq: 0,
+    pendingPatch: null, savingPolicy: false };
   const $ = (sel) => document.querySelector(sel);
   const SEV = { critical: 'критично', high: 'высокая', medium: 'средняя', low: 'низкая', info: 'инфо' };
   const VCLASS = {
@@ -15,14 +16,15 @@
   const FINDING = { new: 'новая', confirmed: 'подтверждена', false_positive: 'ложная', patched: 'закрыта', wontfix: 'не чиним' };
   const ATTACK = { new: 'новая', known: 'известная', patched: 'закрыта', ignored: 'игнор' };
   const PATCH = { draft: 'черновик', approved: 'одобрен', applying: 'применяется', applied: 'применён', failed: 'ошибка',
-    revert_requested: 'откат запрошен', reverted: 'откачен', discarded: 'отброшен' };
+    recovery_required: 'нужно восстановление', revert_requested: 'откат запрошен',
+    reverted: 'откачен', discarded: 'отброшен' };
   const FLAG = { queued: 'в очереди', retry: 'повтор', accepted: 'принят', npc: 'NPC', old: 'устарел',
     own: 'свой', dup: 'повтор', invalid: 'неверный', error: 'ошибка', manual: 'вручную' };
   const NAV = { overview: 'overview', services: 'services', service: 'services', findings: 'findings', finding: 'findings',
     patches: 'patches', patch: 'patches', attacks: 'attacks', attack: 'attacks', exploits: 'exploits',
     exploit: 'exploits', flags: 'flags', board: 'board', chat: 'chat', sla: 'sla', team: 'team', help: 'help', ops: 'ops' };
   const CRUMBS = { overview: 'Обзор', services: 'Сервисы', service: 'Сервисы / карточка', findings: 'Находки',
-    finding: 'Находки / карточка', patches: 'Патчи', patch: 'Патчи / патч', attacks: 'Атаки на нас',
+    finding: 'Находки / карточка', patches: 'Патчи', patch: 'Патч', attacks: 'Атаки на нас',
     attack: 'Атаки / группа', exploits: 'Эксплойты', exploit: 'Эксплойты / редактор', flags: 'Флаги',
     board: 'Табло', chat: 'Чат команды', sla: 'SLA', team: 'Команда', help: 'Помощь', ops: 'Диагностика' };
   const VIEWS = { overview, services, service, findings, finding, patches, patch, attacks, attack,
@@ -88,10 +90,11 @@
       return el('div', { class: cls, text: line || ' ' });
     }));
   }
-  function table(head, rows, onRow) {
+  function table(head, rows, onRow, rowKey) {
     return el('div', { class: 'table-wrap' }, el('table', {},
       el('thead', {}, el('tr', {}, head.map((h) => el('th', { text: h })))),
-      el('tbody', {}, rows.map((cells, i) => el('tr', onRow ? { class: 'click', tabindex: '0', onclick: () => onRow(i),
+      el('tbody', {}, rows.map((cells, i) => el('tr', onRow ? { class: 'click', tabindex: '0',
+        'data-focus-key': rowKey ? rowKey(i) : null, onclick: () => onRow(i),
         onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onRow(i); } } } : {},
         cells.map((c) => el('td', {}, c)))))));
   }
@@ -145,7 +148,7 @@
     es.onmessage = (ev) => {
       let msg; try { msg = JSON.parse(ev.data); } catch (_) { return; }
       if (msg.kind === 'overview' || msg.kind === 'game') updateRound();
-      const current = (location.hash.replace(/^#\/?/, '').split('/')[0]) || 'overview';
+      const current = parseHash().name;
       if (msg.kind === 'chat') {
         chatPing();
         if (current === 'chat') appendChat();
@@ -153,8 +156,11 @@
       }
       const names = { overview: ['overview', 'attacks', 'findings', 'patches', 'services', 'health', 'sla', 'game', 'flags', 'exploits'],
         services: ['services', 'checklist', 'health', 'sources'], service: ['checklist', 'findings', 'patches', 'attacks', 'notes', 'sources'],
-        findings: ['findings'], patches: ['patches'], attacks: ['attacks'], exploits: ['exploits', 'testjobs'], exploit: ['testjobs', 'exploits'], flags: ['flags'],
-        board: ['game'], team: ['settings', 'activity', 'notes', 'agents'], sla: ['game', 'sla'] };
+        findings: ['findings'], patches: ['patches', 'game', 'settings'], patch: ['patches', 'game', 'health', 'settings'],
+        attacks: ['attacks', 'monitor', 'settings', 'agents'], attack: ['attacks', 'patches', 'settings', 'agents'],
+        exploits: ['exploits', 'testjobs'], exploit: ['testjobs', 'exploits'], flags: ['flags'],
+        board: ['game'], team: ['settings', 'activity', 'notes', 'agents'], sla: ['game', 'sla'],
+        ops: ['game', 'health', 'agents', 'patches', 'monitor', 'attacks', 'settings'] };
       if ((names[current] || []).includes(msg.kind)) refresh(true);
     };
   }
@@ -199,6 +205,7 @@
     if (window.matchMedia('(max-width: 860px)').matches) setNavigation(false);
   }
   async function refresh(background = false) {
+    if (background && $('#view :is(.patch-view,.patch-policy,.incident-view) [aria-busy="true"]')) return;
     if (background && $('#view form[data-dirty="true"]')) return;
     if (background && document.activeElement && document.activeElement.closest('#view') && document.activeElement.matches('input, textarea, select')) return;
     const seq = ++S.refreshSeq, hash = location.hash;
@@ -211,13 +218,26 @@
       if (seq !== S.refreshSeq || location.hash !== hash) return;
       if (background && $('#view form[data-dirty="true"]')) return;
       if (background && document.activeElement && document.activeElement.closest('#view') && document.activeElement.matches('input, textarea, select')) return;
+      if (background && $('#view :is(.patch-view,.patch-policy,.incident-view) [aria-busy="true"]')) return;
+      const focusKey = background && document.activeElement?.dataset.focusKey;
       $('#view').replaceChildren(node);
+      if (focusKey) {
+        const next = Array.from(node.querySelectorAll('[data-focus-key]')).find(n => n.dataset.focusKey === focusKey);
+        if (next) next.focus({ preventScroll: true });
+      }
     } catch (err) {
       if (seq === S.refreshSeq && location.hash === hash && err.message !== 'нужен вход' &&
           !(background && $('#view form[data-dirty="true"]'))) {
+        const retry = el('button', { class: 'btn', text: 'Повторить', onclick: () => {
+          retry.disabled = true;
+          retry.textContent = 'Загружаем данные…';
+          refresh();
+        } });
+        const filters = Array.from(r.query.keys()).some(key => key !== 'tab');
+        const reset = r.name === 'ops' && r.query.get('tab') === 'journal' ? '#/ops?tab=journal' : '#/' + r.name;
         $('#view').replaceChildren(el('div', { class: 'empty', role: 'alert' },
-          el('p', { text: err.message }), el('button', { class: 'btn', text: 'Повторить', onclick: () => refresh() }),
-          el('a', { class: 'btn ghost', href: '#/' + r.name, text: 'Сбросить фильтры' })));
+          el('p', { text: err.message }), el('div', { class: 'row retry-actions' }, retry,
+            filters && !r.id ? el('a', { class: 'btn ghost', href: reset, text: 'Сбросить фильтры' }) : null)));
       }
     } finally {
       if (seq === S.refreshSeq) $('#view').setAttribute('aria-busy', 'false');
@@ -233,12 +253,21 @@
   function setNavigation(open) {
     $('#app').classList.toggle('nav-collapsed', !open);
     $('#menuToggle').setAttribute('aria-expanded', String(open));
+    if (!open && $('#sidebar').contains(document.activeElement)) $('#menuToggle').focus();
+    if (open && S.user && window.matchMedia('(max-width: 860px)').matches) $('#nav a').focus();
   }
   $('#menuToggle').addEventListener('click', () => setNavigation($('#app').classList.contains('nav-collapsed')));
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && window.matchMedia('(max-width: 860px)').matches &&
+        !$('#app').classList.contains('nav-collapsed')) {
+      setNavigation(false);
+      $('#menuToggle').focus();
+    }
+  });
   setNavigation(!window.matchMedia('(max-width: 860px)').matches);
   window.matchMedia('(max-width: 860px)').addEventListener('change', (ev) => setNavigation(!ev.matches));
   setInterval(updateRound, 15000);
-  setInterval(() => { if (S.user && ['sla', 'ops'].includes(parseHash().name)) refresh(true); }, 15000);
+  setInterval(() => { if (S.user && ['sla', 'ops', 'patch', 'patches', 'attacks', 'attack'].includes(parseHash().name)) refresh(true); }, 15000);
 
   function healthCell(h) {
     if (!h) return el('span', { class: 'muted', text: 'нет проверки' });
@@ -259,8 +288,8 @@
     const o = await GET('/api/overview');
     const services = o.services || [];
     const up = services.filter((s) => s.sla && s.sla.current === 101).length;
-    const checked = services.filter((s) => s.sla && s.sla.current > 0).length;
-    const down = services.filter((s) => s.sla && s.sla.current && s.sla.current !== 101).length;
+    const down = services.filter((s) => s.sla && [102, 103, 104].includes(s.sla.current)).length;
+    const checked = up + down;
     const crit = services.reduce((n, s) => n + (s.findings || 0), 0);
     const stat = (label, value, cls) => el('div', { class: 'card' },
       el('div', { class: 'stat ' + (cls || ''), text: String(value) }), el('div', { class: 'stat-label', text: label }));
@@ -278,12 +307,13 @@
         el('span', { class: 'muted', text: 'Агенты на связи: ' + (o.agents || []).filter((a) => o.now - a.last_seen < 60).length + ' / ' + (o.agents || []).length }),
         el('a', { href: '#/ops', text: 'Диагностика подключения' })),
       el('div', { class: 'grid overview-metrics' },
-        stat('Сервисов UP', checked ? up + ' / ' + services.length : '—', checked ? 'st-ok' : ''),
+        stat('Сервисов UP', checked ? up + ' / ' + services.length : '—', checked ? (up === services.length ? 'st-ok' : 'st-warn') : ''),
         stat('Сбоев по чекеру', checked ? down : '—', down ? 'st-bad' : ''),
         stat('Важных находок', crit, crit ? 'st-bad' : ''),
         stat('Атак в ленте', attacks.length, attacks.length ? 'st-warn' : '')),
       el('div', { class: 'card' }, el('h2', { text: 'Сервисы' }), services.length ? svc : el('div', { class: 'empty', text: 'Добавьте сервис или отправьте первый скан агента.' })),
-      el('div', { class: 'card' }, el('h2', { text: 'Последние изменения' }), feed((o.activity || []).slice(0, 8))),
+      el('div', { class: 'card' }, el('h2', { text: 'Последние изменения' }),
+        (o.activity || []).length ? feed(o.activity.slice(0, 8)) : el('span', { class: 'muted', text: 'Событий пока нет' })),
       el('div', { class: 'card' }, el('h2', { text: 'Последние атаки на нас' }),
         attacks.length ? table(['Важность', 'Что', 'Классы', 'Повторов', 'Когда'], attacks.map((a) => [
           sev(a.severity), a.summary || a.endpoint, a.vclasses, String(a.count), el('span', { class: 'muted', text: ago(a.last_ts) })]),
@@ -369,7 +399,7 @@
     const attacks = el('div', { class: 'feed' }, (s.attacks || []).slice(0, 40).map((a) => el('div', { class: 'feed-item ' + (a.flags_out ? 'alert' : '') },
       el('div', { class: 'feed-time', text: ago(a.last_ts).replace(' назад', '') }),
       el('div', {}, el('a', { href: '#/attack/' + a.id, text: a.summary || a.endpoint }),
-        el('div', { class: 'feed-who', text: 'повторов ' + a.count + (a.flags_out ? ' · флагов ушло ' + a.flags_out : '') })))));
+        el('div', { class: 'feed-who', text: 'наблюдений ' + a.count + (a.flags_out ? ' · совпадений ' + a.flags_out : '') })))));
     const patches = table(['#', 'Название', 'Статус', 'Подозрение', 'Автор'], (s.patches || []).map((p) => [
       '#' + p.id, p.title, PATCH[p.status] || p.status, el('span', { class: 'st-warn', text: p.suspect || '' }), p.author]),
       (i) => { location.hash = '#/patch/' + s.patches[i].id; });
@@ -472,51 +502,355 @@
   }
 
   // ------------------------------------------------------------ патчи
+  const CHECK_POLICY = {
+    records: 'Агент проверит запись и чтение до и после патча.',
+    tests: 'Есть локальные тесты. Сохранность данных проверьте отдельно.',
+    http: 'Проверяется только статус HTTP. Проверьте запись и чтение вручную.',
+    json: 'Проверяется ответ HTTP. Проверьте запись и чтение вручную.',
+    none: 'Функциональные проверки не настроены.',
+    stale: 'Данные проверок устарели. Проверьте связь с агентом.',
+    error: 'Ошибка в локальной политике проверок.',
+    unknown: 'Защитный агент пока не сообщил о проверках.'
+  };
+  function watchSummary(watch) {
+    const good = watch.rounds.filter(r => r.state === 'up').length;
+    const state = { ok: ['st-ok', '2 из 2 UP'], failed: ['st-bad', 'Сбой сервиса'],
+      incomplete: ['st-warn', 'Нет полного вердикта'], waiting: ['muted', good ? '1 из 2 UP' : 'Ждём раунды'] }[watch.state];
+    return el('strong', { class: state[0], text: state[1] });
+  }
+  function rollbackFailed(p) {
+    return p.status === 'recovery_required' || (p.status === 'failed' && Boolean(p.applied_at));
+  }
+  function patchLabel(p) {
+    if (p.response?.approval?.patch_id === p.id) return 'ждёт повтора';
+    if (p.armed_until) return 'ждёт повтора до ' + clock(p.armed_until);
+    return p.status === 'failed' && p.applied_at ? 'ошибка отката' : PATCH[p.status] || p.status;
+  }
+  function patchWatch(p) {
+    const watch = p.watch;
+    const service = encodeURIComponent(watch.service);
+    return el('section', { class: 'patch-watch', 'aria-label': 'Вердикты после патча' },
+      el('div', { class: 'row spread' }, el('h2', { text: 'Два раунда после патча' }),
+        el('div', { role: 'status' }, watchSummary(watch))),
+      watch.rounds.length ? el('div', { class: 'watch-rounds' }, watch.rounds.map(r => {
+        const text = r.state === 'missing' ? 'Пропуск' : r.state === 'waiting' ? 'Ожидание' : STATUS[r.code] || 'Нет вердикта';
+        const cls = { up: 'st-ok', failed: 'st-bad', unknown: 'st-warn', missing: 'st-warn', waiting: 'muted' }[r.state];
+        return el('div', { class: 'watch-round' },
+          el('span', { class: 'mono muted', text: 'Раунд ' + r.round }),
+          el('strong', { class: cls, text }));
+      })) : el('div', { class: 'muted', text: 'Ожидаем первое наблюдение ForcAD по сервису.' }),
+      el('div', { class: 'row spread small' },
+        el('span', { class: p.auto_revert ? 'st-warn' : 'muted', text: 'Автооткат по SLA ' + (p.auto_revert ? 'включён' : 'выключен') }),
+        el('a', { href: '#/sla?service=' + service, 'data-focus-key': 'patch-sla-' + p.id, text: 'История SLA' })));
+  }
+  function patchPolicy(enabled) {
+    const verb = enabled ? 'Выключить' : 'Включить';
+    const button = el('button', { type: 'button', class: 'btn', 'data-focus-key': 'sla-policy',
+      'aria-label': verb + ' автооткат по SLA', text: verb });
+    button.addEventListener('click', async () => {
+      if (S.savingPolicy) return;
+      const message = enabled ? 'Уже запрошенные откаты останутся в очереди.' :
+        'Переход с UP на DOWN, MUMBLE или CORRUPT в одном из двух следующих раундов может запустить откат без нового подтверждения.';
+      if (!confirm(verb + ' автооткат по SLA для всех сервисов команды?\n' + message)) return;
+      S.savingPolicy = true;
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+      button.textContent = 'Сохраняем…';
+      try {
+        const result = await PATCHM('/api/settings', { auto_revert: enabled ? '0' : '1' });
+        if (!result.changed?.includes('auto_revert')) throw new Error('Панель не подтвердила изменение настройки.');
+        toast('Автооткат по SLA ' + (enabled ? 'выключен' : 'включён'));
+      } catch (e) { toast(e.message, true); }
+      finally {
+        S.savingPolicy = false;
+        button.removeAttribute('aria-busy');
+        button.disabled = false;
+        button.textContent = verb;
+      }
+      if (parseHash().name === 'patches') {
+        await refresh();
+        $('#view .patch-policy button')?.focus({ preventScroll: true });
+      }
+    });
+    return el('section', { class: 'patch-policy', 'aria-label': 'Автооткат по SLA' },
+      el('div', {},
+        el('strong', { role: 'status', class: enabled ? 'st-warn' : '',
+          text: 'Автооткат по SLA ' + (enabled ? 'включён' : 'выключен') }),
+        el('p', { class: 'muted', text: 'Настройка для всех сервисов команды. Учитываются два раунда ForcAD после применения патча.' })), button);
+  }
   async function patches() {
-    const rows = await GET('/api/patches');
-    return el('div', { class: 'grid' },
+    const report = await GET('/api/patches?with_policy=1');
+    const rows = Array.isArray(report) ? report : report.patches;
+    return el('div', { class: 'grid patch-list' },
       el('div', {}, el('h1', { text: 'Патчи' }),
-        el('div', { class: 'muted', text: 'Черновик → одобрение → применение на вулнбоксе с резервной копией и откатом' })),
-      rows.length ? table(['#', 'Сервис', 'Название', 'Автор', 'Статус', 'Подозрение', 'Обновлён'], rows.map((p) => [
-        '#' + p.id, p.service, p.title, p.author, PATCH[p.status] || p.status, el('span', { class: 'st-warn', text: p.suspect || '' }),
-        el('span', { class: 'muted', text: ago(p.updated) })]), (i) => { location.hash = '#/patch/' + rows[i].id; })
+        el('div', { class: 'muted', text: 'Откройте патч для проверки изменений или отката.' })),
+      typeof report.auto_revert === 'boolean' ? patchPolicy(report.auto_revert) : null,
+      rows.length ? table(['#', 'Сервис', 'Название', 'Автор', 'Статус', 'После патча', 'Обновлён'], rows.map((p) => [
+        '#' + p.id, p.service, p.title, el('span', { 'aria-label': 'Автор ' + p.author, text: p.author }),
+        el('span', { class: p.status === 'failed' || rollbackFailed(p) ? 'st-bad' : '', text: patchLabel(p) }),
+        el('div', {}, p.watch ? watchSummary(p.watch) : null, p.suspect ? el('div', { class: 'st-warn', text: p.suspect }) : null),
+        el('span', { class: 'muted', text: ago(p.updated) })]), (i) => { location.hash = '#/patch/' + rows[i].id; },
+      (i) => 'patch-row-' + rows[i].id)
         : el('div', { class: 'empty', text: 'Патчей пока нет' }));
+  }
+  function pendingApproval(p, approval) {
+    return el('section', { class: 'patch-policy', 'aria-label': 'Отложенное одобрение' },
+      el('div', {}, el('strong', { class: 'st-warn', role: 'status', text: 'Патч #' + approval.patch_id + ' ждёт повтора до ' + clock(approval.expires) }),
+        el('p', { class: 'muted' }, 'Автор решения · ' + approval.approved_by + ' · ',
+          el('a', { href: '#/attack/' + approval.incident_id, 'data-focus-key': 'pending-incident', text: 'Событие #' + approval.incident_id }))),
+      approval.patch_id === p.id ? el('button', { type: 'button', class: 'btn', text: 'Отменить ожидание', 'data-focus-key': 'cancel-approval',
+        onclick: ev => patchAction(p.id, 'disarm', ev.currentTarget, { approval_id: approval.approval_id }) }) :
+        el('a', { class: 'btn', href: '#/patch/' + approval.patch_id, 'data-focus-key': 'pending-patch', text: 'Открыть патч' }));
+  }
+  function reviewForm(p, requested) {
+    const options = p.response?.options || [];
+    const waiting = p.response?.approval;
+    if (requested && !options.some(i => String(i.incident_id) === requested)) {
+      return el('div', { class: 'patch-policy', role: 'alert' },
+        el('div', {}, el('strong', { text: 'Применение по этому событию недоступно' }),
+          el('p', { class: 'muted', text: p.response?.reason || 'Проверьте время события и состояние мониторинга.' })),
+        el('a', { class: 'btn', href: '#/patch/' + p.id, text: 'Открыть без условия' }));
+    }
+    const canReview = p.service_path && p.review_id;
+    const when = el('select', { 'data-focus-key': 'apply-when', disabled: !canReview },
+      el('option', { value: '', text: 'Сразу после одобрения' }),
+      options.map(i => el('option', { value: i.incident_id, selected: requested === String(i.incident_id),
+        text: 'Повтор #' + i.incident_id + ' · ' + i.proto.toUpperCase() + ' · порт ' + i.port + ' · ' + clock(i.last_live) })));
+    const note = el('div', { class: 'defer-note muted', role: 'status' });
+    const accept = el('button', { type: 'submit', class: 'btn primary', disabled: true });
+    const reviewed = el('input', { type: 'checkbox', required: true, disabled: !canReview,
+      onchange: ev => { accept.disabled = !ev.target.checked; } });
+    function updateChoice() {
+      reviewed.checked = false;
+      accept.disabled = true;
+      accept.textContent = when.value ? 'Одобрить на 30 минут' : 'Одобрить и применить';
+      note.replaceChildren();
+      if (when.value) note.append('При следующем совпадении в течение 30 минут агент применит этот патч один раз. ',
+        el('a', { href: '#/attack/' + when.value, text: 'Событие #' + when.value }));
+      else if (waiting) note.append(el('span', { class: 'st-warn',
+        text: 'Применение сейчас отменит ожидание патча #' + waiting.patch_id + '.' }));
+    }
+    when.addEventListener('change', updateChoice);
+    updateChoice();
+    return el('form', { class: 'patch-review', onsubmit: ev => {
+      ev.preventDefault();
+      if (!canReview || !reviewed.checked || accept.disabled) return;
+      if (when.value) patchAction(p.id, 'arm', accept, { review_id: p.review_id, incident_id: Number(when.value) });
+      else if (waiting) {
+        if (confirm('Отменить ожидание патча #' + waiting.patch_id + ' и применить патч #' + p.id + ' сейчас?')) {
+          patchAction(p.id, 'approve', accept, { review_id: p.review_id, replace_approval: waiting.approval_id });
+        }
+      } else patchAction(p.id, 'approve', accept, { review_id: p.review_id });
+    } },
+    el('div', { class: 'row spread' },
+      el('span', { class: p.patch_checks === 'records' ? 'st-ok' : 'st-warn', text: CHECK_POLICY[p.patch_checks] || CHECK_POLICY.unknown }),
+      el('a', { href: '#/ops', 'data-focus-key': 'patch-diagnostics', text: 'Диагностика' })),
+    !p.service_path ? el('a', { class: 'st-warn', href: '#/service/' + p.service_id, text: 'Укажите каталог в настройках сервиса' }) : null,
+    options.length ? el('label', { class: 'defer-select' }, 'Когда применить', when) : null,
+    note,
+    el('label', {}, reviewed, 'Я проверил изменения и каталог сервиса'),
+    el('div', { class: 'row' }, accept,
+      el('button', { type: 'button', class: 'btn ghost', onclick: ev => patchAction(p.id, 'discard', ev.currentTarget), text: 'Отбросить' })));
   }
   async function patch(r) {
     const p = await GET('/api/patches/' + r.id);
-    const actions = el('div', { class: 'row' });
-    if (['draft', 'failed', 'reverted'].includes(p.status)) {
-      actions.append(el('button', { class: 'btn primary', onclick: () => patchAction(p.id, 'approve'), text: 'Одобрить и применить' }));
-      actions.append(el('button', { class: 'btn ghost', onclick: () => patchAction(p.id, 'discard'), text: 'Отбросить' }));
-    }
-    if (p.status === 'applied') actions.append(el('button', { class: 'btn danger', onclick: () => patchAction(p.id, 'revert'), text: 'Откатить' }));
-    return el('div', { class: 'grid' },
+    const retry = rollbackFailed(p);
+    const draft = !retry && ['draft', 'failed', 'reverted'].includes(p.status);
+    const target = !draft && p.delivery_target;
+    const destination = target ? [target.agent, target.path, target.container].filter(Boolean).join(' · ') :
+      (p.service_path || 'Каталог не задан') + (p.container ? ' · ' + p.container : '');
+    const approval = p.response?.approval;
+    return el('div', { class: 'grid patch-view' },
       el('div', { class: 'row spread' }, el('div', {}, el('h1', { text: p.title }),
-        el('div', { class: 'muted', text: p.service + ' · ' + (PATCH[p.status] || p.status) + ' · ' + p.author })),
-        el('div', { class: 'row' }, actions, el('a', { class: 'btn small', href: '#/patches', text: '← к списку' }))),
-      p.suspect ? el('div', { class: 'card st-warn', text: 'Подозрение: ' + p.suspect }) : null,
-      el('div', { class: 'card' }, el('h2', { text: 'Изменения' }), renderDiff(p.diff)),
-      p.result ? el('div', { class: 'card' }, el('h2', { text: 'Результат на вулнбоксе' }), el('pre', { text: p.result })) : null);
+        el('div', { class: 'muted' }, el('a', { href: '#/service/' + p.service_id,
+          'data-focus-key': 'patch-service-' + p.service_id, text: p.service }),
+          ' · ' + patchLabel(p) + ' · ' + p.author)),
+        el('div', { class: 'row' }, p.status === 'applied' || retry ?
+          el('button', { class: 'btn danger', type: 'button', 'data-focus-key': 'revert-' + p.id,
+            onclick: ev => patchAction(p.id, 'revert', ev.currentTarget, { target_id: p.target_id }, destination),
+            text: retry ? 'Повторить откат' : 'Откатить' }) : null,
+        el('a', { class: 'btn small', href: '#/patches', 'data-focus-key': 'patch-back', text: 'К списку патчей' }))),
+      draft && approval ? pendingApproval(p, approval) : null,
+      p.response?.triggered_by ? el('a', { href: '#/attack/' + p.response.triggered_by, 'data-focus-key': 'triggered-by',
+        text: 'Задание по повтору события #' + p.response.triggered_by }) : null,
+      p.suspect ? el('div', { role: 'alert', class: 'st-warn', text: p.suspect }) : null,
+      p.watch ? patchWatch(p) : null,
+      p.result ? el('div', {}, el('h2', { text: p.status === 'revert_requested'
+        ? 'Предыдущий результат на вулнбоксе' : 'Результат на вулнбоксе' }),
+        el('pre', { class: p.status === 'failed' || retry ? 'st-bad' : '', text: p.result }),
+        retry ? el('p', { class: 'muted', text: 'Устраните причину ошибки и повторите откат. Агент проверит файлы перед восстановлением.' }) : null) : null,
+      el('section', { class: 'patch-changes' },
+        el('div', { class: 'row spread' }, el('h2', { text: 'Изменения' }),
+          el('code', { class: 'muted', text: destination })),
+        renderDiff(p.diff), draft && approval?.patch_id !== p.id ? reviewForm(p, r.query.get('incident')) : null));
   }
-  async function patchAction(id, action) {
-    if (action === 'revert' && !confirm('Откатить патч на вулнбоксе?')) return;
-    try { await POST('/api/patches/' + id + '/' + action); toast('Готово'); refresh(); } catch (e) { toast(e.message, true); }
+  async function patchAction(id, action, button, payload = {}, destination) {
+    if (button.disabled || S.pendingPatch === id) return;
+    if (action === 'revert' && !confirm('Откатить патч #' + id + '?\n' + destination)) return;
+    if (action === 'discard' && !confirm('Отбросить этот патч?')) return;
+    if (action === 'arm' && !confirm('Одобрить патч #' + id + ' на один повтор события #' + payload.incident_id + ' в ближайшие 30 минут?')) return;
+    const controls = (button.form || button.parentElement).querySelectorAll('button,input,select');
+    S.pendingPatch = id;
+    controls.forEach(control => { control.disabled = true; });
+    button.setAttribute('aria-busy', 'true');
+    button.textContent = 'Отправляем…';
+    let error;
+    try {
+      await POST('/api/patches/' + id + '/' + action, payload);
+    } catch (e) { error = e.message; }
+    finally { S.pendingPatch = null; }
+    const message = error || { approve: 'Патч отправлен агенту', revert: 'Откат запрошен', discard: 'Патч отброшен',
+      arm: 'Патч ждёт повтора события', disarm: 'Ожидание отменено' }[action];
+    const sameCard = () => parseHash().name === 'patch' && Number(parseHash().id) === id;
+    if (!sameCard()) return toast(message, Boolean(error));
+    await refresh();
+    const card = $('#view .patch-view');
+    if (!sameCard() || !card) return;
+    // Keep the next action reachable on short screens. A successful arm
+    // already shows the approver and the deadline in the card.
+    if (action === 'arm' && !error) return;
+    const feedback = el('div', { role: error ? 'alert' : 'status', class: error ? 'st-bad' : 'st-ok', text: message });
+    card.firstElementChild.after(feedback);
+    if (error) feedback.scrollIntoView({ block: 'center' });
   }
 
   // ------------------------------------------------------------ атаки на нас
-  async function attacks() {
-    const rows = await GET('/api/attacks');
-    return el('div', { class: 'grid' },
-      el('div', {}, el('h1', { text: 'Атаки на нас' }),
-        el('div', { class: 'muted', text: 'Атаки сгруппированы по сигнатуре: одна уязвимость с разными значениями — одна строка' })),
-      rows.length ? table(['Важность', 'Сервис', 'Что', 'Классы', 'Повторов', 'Флаги ушли', 'Статус', 'Было'], rows.map((a) => [
-        sev(a.severity), a.service, a.summary || a.endpoint, a.vclasses, String(a.count),
-        el('span', { class: a.flags_out ? 'st-bad' : '', text: String(a.flags_out) }), ATTACK[a.status] || a.status,
-        el('span', { class: 'muted', text: ago(a.last_ts) })]), (i) => { location.hash = '#/attack/' + rows[i].id; })
-        : el('div', { class: 'empty', text: 'Атак не зафиксировано. Вулнбокс присылает события с tcpdump и nginx-логов.' }));
+  function reportLink(href, key, text, cls) {
+    return el('a', { href, text, class: cls, 'data-focus-key': key });
+  }
+  function monitorSection(info) {
+    if (!info) return null;
+    const total = info.agents.length;
+    const checkers = info.valid ? (info.checker_count ? 'Адресов чекеров — ' + info.checker_count : 'Адреса чекеров не заданы') :
+      'Исправьте адреса чекеров';
+    return el('section', { class: 'monitor-section', 'aria-labelledby': 'monitor-title' },
+      el('div', { class: 'row spread' },
+        el('h2', { id: 'monitor-title', text: 'Мониторинг ответов' }),
+        total ? el('strong', { role: 'status', class: info.active === total ? 'st-ok' : 'st-warn',
+          text: 'Активных агентов · ' + info.active + ' из ' + total }) : null),
+      !total ? el('p', { class: 'muted' }, 'Нет агентов защиты. ', reportLink('#/team', 'add-agent', 'Открыть настройки команды')) :
+        info.agents.map(a => el('div', { class: 'monitor-agent' },
+          el('strong', { text: a.name }),
+          el('span', { class: a.state === 'active' ? 'st-ok' : ['unknown', 'waiting', 'disabled', 'starting'].includes(a.state) ? 'st-warn' : 'st-bad', text: a.label }),
+          el('span', { class: 'muted', text: 'Связь · ' + ago(a.seen) }),
+          el('span', { class: 'muted', text: 'Обработка · ' + ago(a.processed) }),
+          a.pending || a.dropped ? el('span', { class: 'queue-warning ' + (a.dropped ? 'st-bad' : 'st-warn'),
+            text: 'В очереди ' + a.pending + ' · потеряно за время работы ' + a.dropped }) : null)),
+      el('div', { class: 'monitor-checkers' },
+        el('span', { class: info.checker_count ? 'muted' : 'st-warn', text: checkers }),
+        el('span', { class: 'muted', text: 'Исключено проверок · ' + info.excluded }),
+        reportLink('#/attacks?tab=checkers', 'checkers', 'Настроить чекеры')));
+  }
+  async function checkerSettings() {
+    const saved = await GET('/api/monitor/checkers');
+    const input = el('textarea', { id: 'checker-ips', spellcheck: 'false', maxlength: '2000', rows: 5, value: saved.checker_ips,
+      'aria-describedby': 'checker-hint checker-warning checker-error', 'data-focus-key': 'checker-ips' });
+    const error = el('div', { id: 'checker-error', role: 'alert', class: 'st-bad' });
+    const submit = el('button', { class: 'btn primary', type: 'submit', text: 'Сохранить', disabled: true });
+    const reload = el('button', { type: 'button', class: 'btn ghost', text: 'Загрузить заново', onclick: () => {
+      if (!form.dataset.dirty || confirm('Сбросить несохранённые изменения?')) refresh();
+    } });
+    input.addEventListener('input', () => {
+      submit.disabled = input.value === saved.checker_ips;
+      input.removeAttribute('aria-invalid');
+      error.replaceChildren();
+    });
+    const form = el('form', { class: 'checker-settings', onsubmit: async ev => {
+      ev.preventDefault();
+      if (submit.disabled) return;
+      if (!confirm('Изменить список чекеров команды? Отложенные одобрения будут отменены.')) return;
+      input.disabled = reload.disabled = submit.disabled = true;
+      submit.setAttribute('aria-busy', 'true');
+      submit.textContent = 'Сохраняем…';
+      error.replaceChildren();
+      try {
+        await PATCHM('/api/monitor/checkers', { checker_ips: input.value, version: saved.version });
+        toast('Настройки чекеров сохранены');
+        if (form.isConnected) location.hash = '#/attacks';
+      } catch (exc) {
+        error.textContent = exc.message;
+        input.disabled = reload.disabled = submit.disabled = false;
+        submit.removeAttribute('aria-busy');
+        submit.textContent = 'Сохранить';
+        input.focus();
+      }
+    } },
+    el('label', { for: 'checker-ips', text: 'IP-адреса чекеров' }),
+    el('p', { id: 'checker-hint', class: 'muted', text: 'Укажите точные IPv4 или IPv6 через запятую или с новой строки. Подсети и имена хостов не принимаются.' }),
+    input, error, el('p', { id: 'checker-warning', class: 'muted',
+      text: 'Все события с этих адресов попадут только в счётчик проверок. Если оставить список пустым, исключения и запуск по событию отключатся.' }),
+    el('div', { class: 'row' }, submit, reportLink('#/attacks', 'checker-cancel', 'Отмена', 'btn ghost'), reload));
+    return el('div', { class: 'grid incident-view' }, el('h1', { text: 'Штатные проверки' }), form);
+  }
+  async function attacks(r) {
+    if (r.query.get('tab') === 'checkers') return checkerSettings();
+    const result = await GET('/api/attacks?with_monitor=1');
+    const rows = Array.isArray(result) ? result : result.items;
+    const active = result.monitor?.active;
+    return el('div', { class: 'grid incident-view' },
+      el('div', { class: 'row spread' }, el('h1', { text: 'Атаки на нас' }),
+        reportLink('#/ops?tab=journal&kind=incident', 'incident-journal', 'Журнал сигналов')),
+      monitorSection(result.monitor),
+      el('section', { class: 'incident-list', 'aria-labelledby': 'incident-title' },
+        el('h2', { id: 'incident-title', text: 'События по сервисам' }),
+        rows.length ? table(['Сервис', 'Важность', 'Событие', 'Наблюдения', 'Совпадения', 'Статус', 'Последнее'],
+          rows.map(a => [a.service, sev(a.severity), el('div', {}, el('strong', { text: a.summary }),
+            el('div', { class: 'muted', text: '#' + a.id + ' · ' + (a.endpoint || '—') })),
+            a.count, el('strong', { class: a.flags_out ? 'st-bad' : '', text: a.flags_out }), ATTACK[a.status] || a.status,
+            el('span', { class: 'muted', text: ago(a.last_ts) })]),
+          i => { location.hash = '#/attack/' + rows[i].id; }, i => 'incident-' + rows[i].id) :
+          el('div', { class: 'empty', text: active ? 'Событий пока нет.' : 'Нет данных о событиях. Проверьте состояние мониторинга.' }),
+        rows.length ? el('p', { class: 'muted', text: 'Совпадения по формату флага требуют проверки. Они могут повторяться и сами по себе не подтверждают кражу.' }) : null));
+  }
+  function incidentDetail(a) {
+    const info = a.incident;
+    const approval = info.approval;
+    const last = info.last_job;
+    const destination = info.service_id ? reportLink('#/service/' + info.service_id, 'incident-service', a.service) :
+      el('span', { text: a.service });
+    const feedback = el('div', { role: 'alert', class: 'st-bad' });
+    const state = el('select', { 'data-focus-key': 'incident-status', onchange: async () => {
+      if (approval && approval.incident_id === a.id && ['patched', 'ignored'].includes(state.value) &&
+          !confirm('Смена статуса отменит отложенное одобрение для этого события. Продолжить?')) {
+        state.value = a.status;
+        return;
+      }
+      state.disabled = true;
+      state.setAttribute('aria-busy', 'true');
+      feedback.replaceChildren();
+      try {
+        await PATCHM('/api/attacks/' + a.id, { status: state.value });
+        if (state.isConnected) await refresh();
+      } catch (exc) {
+        state.disabled = false;
+        state.removeAttribute('aria-busy');
+        state.value = a.status;
+        feedback.textContent = exc.message;
+      }
+    } }, Object.entries(ATTACK).map(([k, v]) => el('option', { value: k, selected: k === a.status, text: v })));
+    const pending = approval ? reportLink('#/patch/' + approval.patch_id, 'incident-pending',
+      'Патч #' + approval.patch_id + ' ждёт повтора события #' + approval.incident_id + ' до ' + clock(approval.expires)) : null;
+    return el('div', { class: 'grid incident-view' },
+      el('div', { class: 'row spread' },
+        el('div', {}, el('h1', { text: a.summary }), el('div', { class: 'muted' }, destination, ' · ', a.endpoint, ' · ', info.agent || 'Агент удалён')),
+        reportLink('#/attacks', 'incident-back', 'Все события', 'btn ghost')),
+      el('section', { class: 'incident-facts', 'aria-label': 'Сведения о событии' },
+        [['Наблюдения', a.count], ['Совпадения', a.flags_out], ['Впервые', ago(a.first_ts)], ['Последнее', ago(a.last_ts)]]
+          .map(([label, value], i) => el('div', {}, el('span', { class: 'muted', text: label }),
+            el('strong', { class: i === 1 && a.flags_out ? 'st-bad' : '', text: value })))),
+      el('div', {}, el('label', { class: 'incident-status' }, 'Статус', state), feedback),
+      el('section', { class: 'incident-actions' }, el('h2', { text: 'Действия с патчами' }),
+        last ? reportLink('#/patch/' + last.id, 'incident-last', 'Патч #' + last.id + ' · ' + last.title + ' · ' + patchLabel(last)) : null,
+        pending || (info.reason ? el('p', { class: 'muted', text: info.reason }) :
+          info.drafts?.length ? el('div', {}, el('p', { text: 'Выберите подготовленный патч для проверки. После одобрения он сможет примениться один раз при повторе в течение 30 минут.' }),
+            info.drafts.map(p => reportLink('#/patch/' + p.id + '?incident=' + a.id, 'draft-' + p.id, 'Проверить #' + p.id + ' · ' + p.title))) :
+            el('p', { class: 'muted', text: 'Нет подготовленных черновиков для этого сервиса.' })),
+        reportLink('#/patches', 'incident-patches', 'Все патчи')),
+      el('p', { class: 'muted', text: 'Панель хранит сводку события без тел запросов и ответов. Совпадение по формату флага требует проверки.' }));
   }
   async function attack(r) {
     const a = await GET('/api/attacks/' + r.id);
+    if (a.incident) return incidentDetail(a);
     const s = a.sample || {};
     const reqs = (s.requests || []).map((q) => el('div', { class: 'card', style: { 'margin-bottom': '12px' } },
       el('div', { class: 'mono', text: (q.method || '') + ' ' + (q.path || '') }),
@@ -533,7 +867,7 @@
             el('dt', { text: 'Правила' }), el('dd', { text: a.rules }),
             el('dt', { text: 'Первая' }), el('dd', { text: new Date(a.first_ts * 1000).toLocaleString('ru-RU') }),
             el('dt', { text: 'Последняя' }), el('dd', { text: new Date(a.last_ts * 1000).toLocaleString('ru-RU') }),
-            el('dt', { text: 'Флаги ушли' }), el('dd', { class: a.flags_out ? 'st-bad' : '', text: String(a.flags_out) }))),
+            el('dt', { text: 'Совпадения' }), el('dd', { class: a.flags_out ? 'st-bad' : '', text: String(a.flags_out) }))),
         el('div', { class: 'card' }, el('h2', { text: 'Адреса атакующих' }),
           sources.length ? el('div', { class: 'feed' }, sources.map(([ip, n]) => el('div', { class: 'feed-item' },
             el('div', { class: 'feed-time', text: String(n) }), el('div', { class: 'mono', text: ip })))) : el('div', { class: 'muted', text: '—' }))),
@@ -850,14 +1184,53 @@
   }
 
   // ------------------------------------------------------------ диагностика и журнал защиты
-  const JOURNAL_KINDS = { sla: 'SLA', patch: 'Патчи', service: 'Сервисы', settings: 'Настройки', agent: 'Агенты',
+  function localSamples(row) {
+    const recent = row.recent || [];
+    const summary = 'Последние проверки. Сбоев ' + recent.filter(ok => !ok).length + ' из ' + recent.length;
+    return el('div', { class: 'sample-strip' + (row.stale ? ' stale' : ''), role: 'img', 'aria-label': summary },
+      recent.map(ok => el('span', { class: ok ? 'sample-ok' : 'sample-failed', 'aria-hidden': 'true' })));
+  }
+  function localHealthSection(report) {
+    const rows = (report.local_health || []).slice();
+    const rank = r => r.stale ? 1 : r.consecutive_failures ? 0 : 2;
+    rows.sort((a, b) => rank(a) - rank(b));
+    const number = value => value.toLocaleString('ru-RU', { maximumFractionDigits: 1 });
+    const plural = new Intl.PluralRules('ru');
+    const failure = { one: 'сбой', few: 'сбоя', many: 'сбоев' };
+    const data = rows.map(r => {
+      const fails = r.consecutive_failures;
+      const status = r.stale ? 'Устарело' : fails > 1 ? fails + ' ' + failure[plural.select(fails)] + ' подряд' :
+        fails ? 'Сбой' : 'В норме';
+      return [
+        el('a', { href: '#/service/' + r.service_id, 'data-focus-key': 'local-' + r.service_id, text: r.service }),
+        el('strong', { class: r.stale ? 'st-warn' : fails ? 'st-bad' : 'st-ok', text: status }),
+        localSamples(r),
+        el('span', { class: 'sample-number', text: number(r.success_percent) + ' %' }),
+        el('span', { class: 'sample-number', text: r.samples }),
+        el('span', { class: 'sample-number', text: r.latency_p95_ms == null ? '—' : number(r.latency_p95_ms) + ' мс' }),
+        el('time', { class: 'muted', datetime: new Date(r.latest * 1000).toISOString(), text: ago(r.latest) })
+      ];
+    });
+    return el('section', { class: 'local-health', 'aria-labelledby': 'local-title' },
+      el('div', { class: 'row spread' },
+        el('h2', { id: 'local-title', text: 'Локальные проверки' }),
+        el('a', { href: '#/sla', 'data-focus-key': 'local-sla', 'aria-label': 'SLA по раундам' },
+          'SLA', el('span', { text: 'по раундам' }))),
+      rows.length ? table(['Сервис', 'Сейчас', 'Последние пробы', 'Успешно', 'Проверок', 'Задержка p95', 'Обновлено'], data) :
+        el('div', { class: 'empty' }, 'Агент ещё не передал результаты. ',
+          el('a', { href: '#/services', 'data-focus-key': 'local-services', text: 'Проверить сервисы' })),
+      rows.length ? el('p', { class: 'muted small', text: 'В расчёте до 60 проверок. На полосе до 20 последних, новые справа. Высокая отметка означает сбой.' }) : null);
+  }
+  const JOURNAL_KINDS = { sla: 'SLA', patch: 'Патчи', incident: 'Сигналы мониторинга', service: 'Сервисы', settings: 'Настройки', agent: 'Агенты',
     login: 'Входы', finding: 'Находки', note: 'Заметки', checklist: 'Чек-листы' };
   async function ops(r) {
     const journalTab = r.query.get('tab') === 'journal';
     const tabs = el('nav', { class: 'ops-tabs', 'aria-label': 'Разделы диагностики' },
-      el('a', { href: '#/ops', class: !journalTab ? 'selected' : '', 'aria-current': !journalTab ? 'page' : null, text: 'Подключение' }),
-      el('a', { href: '#/ops?tab=journal', class: journalTab ? 'selected' : '', 'aria-current': journalTab ? 'page' : null, text: 'Журнал защиты' }));
-    const head = el('div', {}, el('h1', { text: 'Диагностика' }), el('p', { class: 'muted', text: 'Свежесть данных и состояние защитного контура' }));
+      el('a', { href: '#/ops', 'data-focus-key': 'ops-connection', class: !journalTab ? 'selected' : '',
+        'aria-current': !journalTab ? 'page' : null, text: 'Подключение' }),
+      el('a', { href: '#/ops?tab=journal', 'data-focus-key': 'ops-journal', class: journalTab ? 'selected' : '',
+        'aria-current': journalTab ? 'page' : null, text: 'Журнал защиты' }));
+    const head = el('div', {}, el('h1', { text: 'Диагностика' }));
     if (journalTab) {
       const q = new URLSearchParams();
       for (const key of ['before', 'level', 'kind', 'q']) if (r.query.get(key)) q.set(key, r.query.get(key));
@@ -879,15 +1252,19 @@
           report.next_before ? el('a', { class: 'btn', href: queryLink('ops', r.query, { before: report.next_before }), text: 'Более ранние' }) : el('span', { class: 'muted', text: 'Конец журнала' })));
     }
     const report = await GET('/api/diagnostics');
-    return el('div', { class: 'grid' }, head, tabs,
-      el('div', { class: 'row spread' }, el('span', { class: report.warnings ? 'st-warn' : 'st-ok',
-        text: report.warnings ? 'Требуют внимания: ' + report.warnings : 'Проверки подключения пройдены' }),
-        el('a', { class: 'btn', href: '/api/diagnostics/export.json', download: 'adkit-diagnostics.json', text: 'Скачать диагностику' })),
-      el('p', { class: 'muted small', text: 'Снимок ' + clock(report.generated_at) + '. Это диагностика наблюдения, а не гарантия исправности сервиса.' }),
-      el('section', { class: 'diagnostic-list', 'aria-label': 'Результаты диагностики' }, report.checks.map(c =>
+    head.append(el('span', { class: report.warnings ? 'st-warn' : 'st-ok',
+      text: report.warnings ? 'Замечаний — ' + report.warnings : 'Проверки пройдены' }));
+    return el('div', { class: 'grid' },
+      el('div', { class: 'row spread' }, head,
+        el('a', { class: 'btn', href: '/api/diagnostics/export.json', download: 'adkit-diagnostics.json',
+          'aria-label': 'Скачать JSON диагностики', 'data-focus-key': 'local-export', text: 'Скачать JSON' })), tabs,
+      localHealthSection(report),
+      el('section', { class: 'diagnostic-list', 'aria-label': 'Результаты диагностики' },
+        el('h2', { text: 'Подключение и настройки · ' + clock(report.generated_at) }), report.checks.map(c =>
         el('div', { class: 'diagnostic-row' }, el('span', { class: c.state === 'ok' ? 'st-ok' : 'st-warn', text: c.state === 'ok' ? 'OK' : 'Внимание' }),
-          el('div', {}, el('a', { href: c.href, text: c.title }), el('p', { class: 'muted', text: c.detail }))))),
-      el('p', { class: 'muted small', text: 'В выгрузке — результаты этих проверок, имена и время связи агентов, состояния доставки патчей. Пароли, токены, исходники и содержимое заданий не включаются.' }));
+          el('div', {}, el('a', { href: c.href, 'data-focus-key': 'diagnostic-' + c.id, text: c.title }),
+            el('p', { class: 'muted', text: c.detail }))))),
+      el('p', { class: 'muted small', text: 'Выгрузка включает результаты проверок, время связи агентов и состояния заданий. Пароли, токены, исходники и содержимое заданий исключены.' }));
   }
 
   // ------------------------------------------------------------ помощь (README на сайте)

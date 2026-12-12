@@ -10,12 +10,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import stat
 import tempfile
-import time
-import urllib.request
 
 from ..common import diffs, process
+from . import readiness
+from .readiness import health
 
 MAX_FILE = 2 * 1024 * 1024
 
@@ -68,7 +70,11 @@ def atomic(path, data, mode=0o600, owner=None):
         finally:
             if os.path.exists(name):
                 os.unlink(name)
-    directory = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    directory = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
     finally:
@@ -112,45 +118,64 @@ def locked(root, backups):
         os.close(fd)
 
 
-def policy(root, service):
-    file = os.environ.get('ADKIT_PATCH_POLICY')
+def read_policy(file=None):
+    file = file or os.environ.get('ADKIT_PATCH_POLICY')
     if not file:
-        return {}
-    data = json.loads(Path(file).read_text())
-    profile = data.get('services', {}).get(service, {})
-    if profile and Path(profile.get('root', '')).resolve() != root:
+        return {'services': {}}
+    data = readiness.parse_json(Path(file).read_bytes())
+    if not isinstance(data, dict) or not isinstance(data.get('services'), dict):
+        raise ValueError('в политике проверок нужен объект services')
+    for key in ('require_record_check', 'require_health'):
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError('%s должен быть логическим значением' % key)
+    return data
+
+
+def policy(root, service, data=None):
+    if data is None:
+        data = read_policy()
+    profile = data['services'].get(service, {})
+    if not isinstance(profile, dict):
+        raise ValueError('неверный профиль проверок сервиса')
+    if profile and (not isinstance(profile.get('root'), str) or not Path(profile['root']).is_absolute()
+                    or Path(profile['root']).resolve() != root):
         raise ValueError('корень сервиса не совпадает с локальной политикой проверок')
+    if 'timeout' in profile and (type(profile['timeout']) is not int or not 1 <= profile['timeout'] <= 120):
+        raise ValueError('timeout должен быть целым числом секунд от 1 до 120')
+    if data.get('require_health') and not profile.get('health'):
+        raise ValueError('для сервиса не задана обязательная проверка доступности')
+    if data.get('require_record_check') and not profile.get('record_check'):
+        raise ValueError('для сервиса не задана обязательная проверка записи и чтения')
+    if 'record_check' in profile:
+        validate_command(profile['record_check'])
+    if not isinstance(profile.get('checks', []), list):
+        raise ValueError('checks должен быть списком команд')
+    for argv in profile.get('checks', []):
+        validate_command(argv)
+    if 'health' in profile:
+        readiness.validate(profile['health'])
     return profile
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+def profile_kind(profile):
+    if profile.get('record_check'):
+        return 'records'
+    if profile.get('checks'):
+        return 'tests'
+    if profile.get('health'):
+        return 'json' if profile['health'].get('json_equals') else 'http'
+    return 'none'
 
 
-def health(profile, semantic=True):
-    rule = profile.get('health')
-    if not rule:
-        return
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    attempts = max(1, min(int(rule.get('attempts', 3)), 10))
-    for attempt in range(attempts):
-        try:
-            with opener.open(rule['url'], timeout=3) as response:
-                if response.status != int(rule.get('status', 200)):
-                    raise ValueError('неожиданный HTTP-статус')
-                if semantic and rule.get('json_equals'):
-                    body = response.read(65537)
-                    if len(body) > 65536:
-                        raise ValueError('слишком большой ответ проверки')
-                    obj = json.loads(body)
-                    if not isinstance(obj, dict) or any(obj.get(k) != v for k, v in rule['json_equals'].items()):
-                        raise ValueError('ответ health-check не соответствует ожиданиям')
-                return
-        except (OSError, ValueError):
-            if attempt + 1 == attempts:
-                raise ValueError('health-check не прошёл')
-            time.sleep(.2)
+def check_kind(service):
+    """Report capabilities only. Never send commands, file names or test data."""
+    try:
+        if not service.get('path'):
+            return 'none'
+        profile = policy(Path(service['path']).resolve(), service['name'])
+        return profile_kind(profile)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return 'error'
 
 
 def restart(container):
@@ -171,15 +196,62 @@ def verify_syntax(path, data):
         json.loads(data.decode('utf-8'))
 
 
+def validate_command(argv):
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x and '\x00' not in x for x in argv):
+        raise ValueError('проверка должна быть массивом аргументов без shell')
+
+
+def run_check(profile, root, argv, label, extra_env=None):
+    validate_command(argv)
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'}
+    env.update(extra_env or {})
+    try:
+        result = process.run(argv, cwd=str(root), env=env, timeout=profile.get('timeout', 30), max_output=262144)
+    except OSError as exc:
+        raise ValueError('%s не запустилась (%s)' % (label, type(exc).__name__)) from None
+    if result.error or result.returncode:
+        # stdout, stderr and arguments can include data from the service.
+        raise ValueError('%s не прошла (%s)' % (label, result.error or 'код %s' % result.returncode))
+
+
 def check_commands(profile, root):
     for argv in profile.get('checks', []):
-        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-            raise ValueError('проверка должна быть массивом аргументов без shell')
-        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'}
-        result = process.run(argv, cwd=str(root), env=env,
-                             timeout=max(1, min(int(profile.get('timeout', 30)), 120)), max_output=262144)
-        if result.error or result.returncode:
-            raise ValueError('локальная проверка не прошла: %s (код %s, %s)' % (argv[0], result.returncode, result.error))
+        run_check(profile, root, argv, 'локальная проверка')
+
+
+def record_check(profile, root, state, phase):
+    """One operator-owned command, one private temporary state file per transaction."""
+    if not profile.get('record_check'):
+        return
+    label = {'before': 'проверка записи и чтения до патча', 'after': 'проверка данных после патча',
+             'restored': 'проверка данных после отката'}[phase]
+    run_check(profile, root, profile['record_check'], label,
+              {'ADKIT_CHECK_STATE': str(state), 'ADKIT_CHECK_PHASE': phase})
+    if phase == 'before' and (state.is_symlink() or not state.is_file() or not state.stat().st_size):
+        raise ValueError('проверка не сохранила контрольную запись')
+
+
+@contextmanager
+def record_state(backups, task):
+    """Keep the private marker discoverable across an abrupt agent exit."""
+    delivery = task.get('_delivery')
+    if not delivery:
+        with tempfile.TemporaryDirectory(prefix='.check-', dir=str(backups)) as scratch:
+            yield Path(scratch) / 'record'
+        return
+    if not re.fullmatch('[0-9a-f]{32}', delivery):
+        raise ValueError('неверный номер доставки')
+    directory = backups / ('.check-' + delivery)
+    if directory.is_symlink():
+        raise ValueError('ошибка каталога контрольной записи')
+    directory.mkdir(mode=0o700, exist_ok=bool(task.get('_resume')))
+    state = directory / 'record'
+    try:
+        yield state
+    finally:
+        # A local checker may leave auxiliary files next to the marker.
+        # Cleanup must not change the outcome of an already committed patch.
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 def load_manifest(base, root):
@@ -187,12 +259,55 @@ def load_manifest(base, root):
     if not file.exists():
         return None
     manifest = json.loads(read(file))
-    if manifest.get('schema') != 1 or manifest.get('root') != str(root):
+    if (not isinstance(manifest, dict) or manifest.get('schema') != 1 or manifest.get('root') != str(root)
+            or str(manifest.get('patch_id')) != base.name or not isinstance(manifest.get('files'), list)
+            or not manifest['files'] or manifest.get('state') not in (
+                'staging', 'prepared', 'rolling_back', 'applied', 'rolled_back')):
         raise ValueError('резервная копия принадлежит другому сервису или имеет неизвестный формат')
     return manifest
 
 
-def restore(root, base, manifest):
+def needs_recovery(task, backups):
+    """Only this delivery's durable preparation can require a recovery job."""
+    try:
+        pid = str(int(task['patch_id']))
+        base = Path(backups) / pid
+        if base.is_symlink() or not task.get('_delivery'):
+            return False
+        manifest = load_manifest(base, Path(task['path']).resolve())
+        return bool(manifest and manifest.get('delivery') == task['_delivery']
+                    and manifest['state'] in ('prepared', 'rolling_back'))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
+
+
+def _matches(root, manifest, version):
+    return all(digest(read(target(root, f['path']))) == f[version] for f in manifest['files'])
+
+
+def _prepare(base, root, staged, task, diff_hash):
+    """A partial backup must be distinguishable from an older unknown format."""
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    sync_directory(base.parent)
+    manifest = {'schema': 1, 'root': str(root), 'diff_sha256': diff_hash, 'state': 'staging',
+                'delivery': task.get('_delivery'), 'service': task.get('service', ''),
+                'container': task.get('container'), 'patch_id': int(task['patch_id']), 'files': []}
+    for n, (rel, before, after, mode, owner) in enumerate(staged):
+        manifest['files'].append({'path': rel, 'backup': 'before/%04d' % n, 'before': digest(before),
+                                  'after': digest(after), 'mode': mode, 'uid': owner[0], 'gid': owner[1]})
+    save(base, manifest)
+    for item, (_, before, _, _, _) in zip(manifest['files'], staged):
+        if before is not None:
+            path = target(base, item['backup'])
+            atomic(path, before)
+            if digest(read(path)) != item['before']:
+                raise ValueError('не удалось проверить резервную копию: ' + item['path'])
+    manifest['state'] = 'prepared'
+    save(base, manifest)
+    return manifest
+
+
+def restore(root, base, manifest, task, profile, state=None):
     # Check every path and backup before changing any file; preserve later edits.
     prepared = []
     for item in manifest['files']:
@@ -212,6 +327,21 @@ def restore(root, base, manifest):
             raise ValueError('файл изменился во время отката: ' + str(path))
         if current != digest(data):
             atomic(path, data, mode, owner)
+    # If restart or verification is interrupted, a retry must finish recovery
+    # before another application can start.
+    restart(manifest.get('container', task.get('container')))
+    health(profile, semantic=False)
+    if state is not None:
+        record_check(profile, root, state, 'restored')
+    elif profile.get('record_check'):
+        # The pre-apply marker is deliberately temporary. On an explicit revert
+        # or process restart check a fresh round trip on the restored version.
+        with tempfile.TemporaryDirectory(prefix='.check-', dir=str(base.parent)) as scratch:
+            fresh = Path(scratch) / 'record'
+            record_check(profile, root, fresh, 'before')
+            record_check(profile, root, fresh, 'restored')
+    if not _matches(root, manifest, 'before'):
+        raise ValueError('файлы изменились при проверке отката')
     manifest['state'] = 'rolled_back'
     save(base, manifest)
 
@@ -219,21 +349,30 @@ def restore(root, base, manifest):
 def apply(task, backups):
     try:
         root, backups, base = context(task, backups)
-        with locked(root, backups):
+        with locked(root, backups), record_state(backups, task) as state:
             manifest = load_manifest(base, root)
             diff_hash = digest(task['diff'].encode('utf-8'))
+            if task.get('_resume') and (not manifest or manifest.get('delivery') != task.get('_delivery')):
+                return 'failed', 'Применение прервано до записи манифеста. Требуется новое одобрение.'
             if manifest:
                 if manifest['diff_sha256'] != diff_hash:
                     raise ValueError('номер патча уже занят другим diff')
                 if manifest['state'] == 'applied':
-                    if all(digest(read(target(root, f['path']))) == f['after'] for f in manifest['files']):
+                    if (manifest.get('delivery') and task.get('_delivery')
+                            and manifest['delivery'] != task['_delivery']):
+                        raise ValueError('патч уже применён в другом задании')
+                    if _matches(root, manifest, 'after'):
                         return 'done', 'патч уже применён; резервная копия сохранена'
                     raise ValueError('содержимое изменилось после применения патча')
                 if manifest['state'] in ('prepared', 'rolling_back'):
-                    restore(root, base, manifest)
-                    restart(task.get('container'))
-                    health(policy(root, task.get('service', '')), semantic=False)
+                    previous = state if task.get('_resume') and state.is_file() and not state.is_symlink() else None
+                    profile = policy(root, manifest.get('service', task.get('service', '')))
+                    restore(root, base, manifest, task, profile, previous)
                     return 'failed', 'прерванное применение восстановлено; требуется повторное применение'
+                if task.get('_resume'):
+                    if manifest['state'] == 'staging':
+                        return 'failed', 'Создание резервной копии прервано. Файлы сервиса не изменены.'
+                    return 'failed', 'При предыдущей попытке изменения уже откачены.'
             elif base.exists() and any(base.iterdir()):
                 raise ValueError('найдена резервная копия старого формата; перезапись запрещена')
             changes = diffs.parse(task['diff'])
@@ -242,6 +381,10 @@ def apply(task, backups):
             if len(expected) != len(supplied) or set(expected) != {c['path'] for c in changes}:
                 raise ValueError('список файлов задания не совпадает с diff')
             profile = policy(root, task.get('service', ''))
+            if 'incident' in task:
+                kind = profile_kind(profile)
+                if kind == 'none' or task['incident'].get('checks') != kind:
+                    raise ValueError('отложенное применение остановлено, изменились локальные проверки сервиса')
             staged, total = [], 0
             for change in changes:
                 path = target(root, change['path'])
@@ -261,16 +404,8 @@ def apply(task, backups):
                 owner = (path.stat().st_uid, path.stat().st_gid) if before is not None else (os.geteuid(), os.getegid())
                 staged.append((change['path'], before, after, mode, owner))
             health(profile, semantic=False)
-            base.mkdir(parents=True, exist_ok=True, mode=0o700)
-            manifest = {'schema': 1, 'root': str(root), 'diff_sha256': diff_hash, 'state': 'prepared',
-                        'patch_id': int(task['patch_id']), 'files': []}
-            for n, (rel, before, after, mode, owner) in enumerate(staged):
-                backup = 'before/%04d' % n
-                if before is not None:
-                    atomic(base / backup, before)
-                manifest['files'].append({'path': rel, 'backup': backup, 'before': digest(before),
-                                          'after': digest(after), 'mode': mode, 'uid': owner[0], 'gid': owner[1]})
-            save(base, manifest)
+            record_check(profile, root, state, 'before')
+            manifest = _prepare(base, root, staged, task, diff_hash)
             try:
                 for rel, before, after, mode, owner in staged:
                     path = target(root, rel)
@@ -278,27 +413,34 @@ def apply(task, backups):
                         raise ValueError('файл изменился во время применения: ' + rel)
                     atomic(path, after, mode, owner)
                 restart(task.get('container'))
-                check_commands(profile, root)
                 health(profile)
+                check_commands(profile, root)
+                record_check(profile, root, state, 'after')
                 # Checks are allowed to execute local tests, but not silently
                 # change the reviewed files and still report the diff applied.
-                if any(digest(read(target(root, rel))) != digest(after) for rel, _, after, _, _ in staged):
+                if not _matches(root, manifest, 'after'):
                     raise ValueError('проверка изменила файл патча')
                 manifest['state'] = 'applied'
                 save(base, manifest)
             except Exception as exc:
                 try:
-                    restore(root, base, manifest)
-                    restart(task.get('container'))
-                    health(profile, semantic=False)
-                    return 'failed', '%s; изменения автоматически откачены' % type(exc).__name__ + ': ' + str(exc)
+                    restore(root, base, manifest, task, profile, state)
+                    return 'failed', 'Изменения автоматически откачены. %s' % exc
                 except Exception as recovery:
-                    return 'failed', 'ошибка: %s; откат требует внимания: %s' % (exc, recovery)
-            note = 'проверены хэши и синтаксис Python/JSON; применено файлов: %d' % len(staged)
-            note += ('; локальные проверки пройдены' if profile.get('checks') or profile.get('health')
-                     else '; функциональная проверка не настроена')
+                    if str(recovery) == str(exc):
+                        return 'failed', 'Откат требует внимания. Ошибка повторилась при восстановлении. %s' % recovery
+                    return 'failed', 'Откат требует внимания. %s. Причина отката — %s' % (recovery, exc)
+            note = 'Хэши проверены. Изменено файлов — %d. ' % len(staged)
+            if profile.get('record_check'):
+                note += 'Проверены запись и чтение до и после патча.'
+            elif profile.get('checks'):
+                note += 'Локальные тесты пройдены. Сохранность данных отдельно не проверялась.'
+            elif profile.get('health'):
+                note += 'Проверена доступность HTTP. Запись и чтение не проверялись.'
+            else:
+                note += 'Функциональная проверка не настроена.'
             return 'done', note
-    except (OSError, ValueError, KeyError, SyntaxError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError) as exc:
         return 'failed', str(exc)
 
 
@@ -309,9 +451,17 @@ def revert(task, backups):
             manifest = load_manifest(base, root)
             if not manifest:
                 raise ValueError('нет проверяемого manifest.json; старая копия требует ручного восстановления')
-            restore(root, base, manifest)
-            restart(task.get('container'))
-            health(policy(root, task.get('service', '')), semantic=False)
+            if manifest['state'] == 'staging':
+                raise ValueError('резервная копия не была завершена, патч не применялся')
+            if (task.get('applied_delivery') and manifest.get('delivery')
+                    and task['applied_delivery'] != manifest['delivery']):
+                raise ValueError('резервная копия относится к другому применению патча')
+            if manifest['state'] == 'rolled_back':
+                if _matches(root, manifest, 'before'):
+                    return 'done', 'откат уже выполнен'
+                raise ValueError('содержимое изменилось после отката')
+            profile = policy(root, manifest.get('service', task.get('service', '')))
+            restore(root, base, manifest, task, profile)
             return 'done', 'восстановлено файлов: %d' % len(manifest['files'])
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return 'failed', str(exc)

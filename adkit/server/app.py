@@ -93,9 +93,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def body(self):
         length = int(self.headers.get('Content-Length') or 0)
-        if length > MAX_BODY:
+        if not 0 <= length <= MAX_BODY:
             raise HTTPError(413, 'слишком большой запрос')
         raw = self.rfile.read(length) if length else b''
+        self._body_consumed = True
         if not raw:
             return {}
         try:
@@ -116,6 +117,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(data)))
+        if self.headers.get('Transfer-Encoding') or (
+                self.headers.get('Content-Length', '0') != '0' and not getattr(self, '_body_consumed', False)):
+            # Routes such as logout/toggle do not need the body. Never let unread
+            # bytes become the next method on a proxy's reused HTTP/1.1 connection.
+            self.close_connection = True
+            self.send_header('Connection', 'close')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
@@ -140,10 +147,18 @@ class Handler(BaseHTTPRequestHandler):
         return value[7:].strip() if value.startswith('Bearer ') else ''
 
     def dispatch(self, method):
+        self._body_consumed = False
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         self.query = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items()}
         try:
+            lengths = self.headers.get_all('Content-Length') or ['0']
+            if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not lengths[0].isdigit():
+                self.close_connection = True
+                raise HTTPError(400, 'неверная длина запроса')
+            if int(lengths[0]) > MAX_BODY:
+                self.close_connection = True
+                raise HTTPError(413, 'слишком большой запрос')
             if method == 'GET' and not path.startswith(('/api/', '/agent/', '/farm/')):
                 return self.static(path)
             for verb, regex, who, func in ROUTES:

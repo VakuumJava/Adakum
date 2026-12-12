@@ -41,7 +41,9 @@ def cmd_setup(args):
 
 def cmd_run_supervisor(args):
     from . import supervisor
-    return supervisor.run(forcad_url=args.forcad, iface=args.capture, ports=args.ports, rotate=args.rotate)
+    return supervisor.run(forcad_url=args.forcad, iface=args.capture, ports=args.ports, rotate=args.rotate,
+                          health_interval=args.health_interval, sync_interval=args.sync_interval,
+                          game_interval=args.game_interval)
 
 
 def cmd_discover(args):
@@ -211,25 +213,20 @@ def revert_patch(task):
 
 
 def cmd_sync(args):
+    from .delivery import sync_once
     panel = P.Panel()
+    if not args.once and args.interval < 1:
+        raise ValueError('интервал синхронизации должен быть положительным')
     while True:
-        tasks = panel.get('/agent/tasks')
-        for task in tasks:
-            payload = json.loads(task.get('payload') or '{}')
-            try:
-                panel.post('/agent/tasks/%d' % task['id'], {'status': 'running'})
-                if task['kind'] == 'apply_patch':
-                    status, text = apply_patch(payload)
-                elif task['kind'] == 'revert_patch':
-                    status, text = revert_patch(payload)
-                else:
-                    status, text = 'failed', 'неизвестная задача %s' % task['kind']
-            except Exception as exc:  # задача не должна ронять агент
-                status, text = 'failed', '%s: %s' % (type(exc).__name__, exc)
-            print('задача #%d %s: %s' % (task['id'], task['kind'], status))
-            panel.post('/agent/tasks/%d' % task['id'], {'status': status, 'result': text})
-        if args.once:
-            return 0
+        try:
+            result = sync_once(panel)
+        except P.PanelError as exc:
+            if args.once:
+                raise
+            print('синхронизация: %s' % exc, file=sys.stderr)
+        else:
+            if args.once:
+                return result
         time.sleep(args.interval)
 
 
@@ -248,6 +245,7 @@ def cmd_nginx(args):
 
 def cmd_attacks(args):
     from ..agent import traffic
+    from ..common.incidents import metadata, reports
     ports = {}
     for item in args.ports or []:
         port, _, name = item.partition(':')
@@ -261,11 +259,15 @@ def cmd_attacks(args):
         counts[ev['severity']] = counts.get(ev['severity'], 0) + 1
     print('событий: %d %s' % (len(events), json.dumps(counts, ensure_ascii=False)))
     for ev in events[:args.show]:
-        print('  [%s] %s  (%s)' % (ev['severity'], ev['summary'], ev['signature']))
+        item = metadata(ev)
+        if item:
+            print('  [%s] порт %s · совпадений %d' % (item['severity'], item['port'] or '—', item['match_count']))
     if args.push and events:
-        result = P.Panel().post('/agent/attacks', {'events': events})
-        print('в панель: новых групп %d, флагов ушло по известным группам %d'
-              % (result['new'], result['flag_alerts']))
+        panel = P.Panel()
+        for report in reports(events):
+            result = panel.post('/agent/attacks', report)
+            print('в панель: новых групп %d, предупреждений %d, проверок чекера %d'
+                  % (result['new'], result['flag_alerts'], result.get('excluded', 0)))
     return 0
 
 
@@ -304,6 +306,9 @@ def main(argv=None):
     rn.add_argument('--port', dest='ports', action='append', type=int, default=[], metavar='PORT',
                     help='порт сервиса для захвата (повторяемый); без портов — весь TCP')
     rn.add_argument('--rotate', type=int, default=30, help='период ротации pcap, с')
+    rn.add_argument('--health-interval', type=int, default=20, help='период локальной проверки, с')
+    rn.add_argument('--sync-interval', type=int, default=15, help='период опроса очереди патчей, с')
+    rn.add_argument('--game-interval', type=int, default=20, help='период опроса SLA ForcAD, с')
     rn.set_defaults(fn=cmd_run_supervisor)
     c = sub.add_parser('scan', help='скан исходников')
     c.add_argument('path')

@@ -4,9 +4,10 @@ import io
 
 from .db import now
 from .logic import STATUS_NAMES, settings
+from . import local_health, logic, monitoring, patch_review
 
 VERDICTS = (101, 102, 103, 104)
-FAILURES = (102, 103, 104)
+FAILURES = patch_review.FAILURES
 
 
 def integer(value, default, minimum, maximum, label):
@@ -22,12 +23,7 @@ def integer(value, default, minimum, maximum, label):
 def freshness(db, stamp=None):
     stamp = now() if stamp is None else stamp
     state = db.game('round') or {}
-    config = settings(db)
-    try:
-        duration = max(1, min(86400, int(config['round_time'])))
-    except (ValueError, TypeError):
-        duration = 60
-    threshold = max(60, duration * 3)
+    duration, threshold = logic.round_timing(db)
     seen, progressed = state.get('seen'), state.get('progressed_at')
     age = max(0, stamp - seen) if seen else None
     progress_age = max(0, stamp - progressed) if progressed else None
@@ -67,8 +63,8 @@ def incident_intervals(history, start, end):
 
 def sla_report(db, query):
     window = integer(query.get('window'), 60, 1, 300, 'Окно раундов')
-    latest = max(int((db.game('round') or {}).get('round') or 0),
-                 db.value("SELECT MAX(round) FROM sla WHERE source='forcad'", default=0))
+    latest = int((db.game('round') or {}).get('round') or 0) or db.value(
+        "SELECT MAX(round) FROM sla WHERE source='forcad'", default=0)
     end = integer(query.get('end'), latest, 0, max(latest, 0), 'Последний раунд')
     start = max(1, end - window + 1)
     expected = max(0, end - start + 1)
@@ -153,8 +149,28 @@ def diagnostics(db):
     online = sum(bool(a['last_seen']) and stamp - a['last_seen'] <= 60 for a in agents)
     add('agents', 'ok' if online else 'warn', 'Защитные агенты',
         '%s из %s на связи за последнюю минуту.' % (online, len(agents)), '#/team')
+    monitor = monitoring.summary(db, stamp)
+    working = monitor['active']
+    agents_total = len(monitor['agents'])
+    detail = 'Активных агентов %d из %d. Проверок чекера исключено %d.' % (
+        working, agents_total, monitor['excluded'])
+    pending = sum(a['pending'] for a in monitor['agents'])
+    dropped = sum(a['dropped'] for a in monitor['agents'])
+    if pending or dropped:
+        detail += ' В очереди %d, потеряно %d.' % (pending, dropped)
+    if not monitor['valid']:
+        detail += ' Исправьте адреса чекеров.'
+    elif not monitor['checker_count']:
+        detail += ' Адреса чекеров не заданы.'
+    healthy = working and working == agents_total and monitor['checker_count'] and not (pending or dropped)
+    add('traffic-monitor', 'ok' if healthy else 'warn',
+        'Мониторинг ответов', detail, '#/attacks')
     if not services:
-        add('services', 'warn', 'Сервисы', 'Добавьте сервисы или отправьте скан.', '#/services')
+        add('services', 'warn', 'Сервисы', 'Добавьте свои сервисы, когда получите игровую машину.', '#/services')
+    kinds = {'unknown': 'агент не сообщил о проверках патча', 'stale': 'сведения о проверках патча устарели',
+             'none': 'нет функциональной проверки патча', 'error': 'ошибка в локальной политике патчей',
+             'http': 'после патча проверяется только статус HTTP', 'json': 'проверяется ответ, без записи и чтения',
+             'tests': 'есть локальные тесты, отдельная проверка данных не настроена'}
     for service in services:
         problems = []
         if not service['port']:
@@ -170,17 +186,26 @@ def diagnostics(db):
             problems.append('локальная проверка устарела')
         elif not local['ok']:
             problems.append('локальная проверка сообщает о сбое')
+        kind = patch_review.checks_for(db, service['name'])
+        if kind in kinds:
+            problems.append(kinds[kind])
         add('service-%s' % service['id'], 'warn' if problems else 'ok', service['name'],
-            '; '.join(problems) if problems else 'Проверки и настройки доступны.', '#/service/%s' % service['id'])
+            '; '.join(problems) if problems else 'Настроена проверка записи и чтения при применении патча.',
+            '#/service/%s' % service['id'])
     tasks = db.all("SELECT id, kind, status, created, updated FROM tasks WHERE kind IN ('apply_patch','revert_patch') "
                    "AND status IN ('pending','running') ORDER BY id")
     overdue = sum(stamp - (t['created'] if t['status'] == 'pending' else t['updated']) > 120 for t in tasks)
-    add('patch-tasks', 'warn' if overdue else 'ok', 'Доставка патчей',
-        '%s заданий ожидают или выполняются; %s без завершения больше двух минут.' % (len(tasks), overdue), '#/patches')
+    unresolved = db.value("SELECT COUNT(*) FROM patches WHERE status='recovery_required' "
+                          "OR (status='failed' AND applied_at IS NOT NULL)")
+    summary = 'В очереди и в работе — %d. Дольше двух минут — %d.' % (len(tasks), overdue)
+    if unresolved:
+        summary += ' Незавершённых откатов — %d. Проверьте результат в карточке патча.' % unresolved
+    add('patch-tasks', 'warn' if overdue or unresolved else 'ok', 'Доставка патчей', summary, '#/patches')
     for agent in agents:
         agent['online'] = bool(agent['last_seen']) and stamp - agent['last_seen'] <= 60
     # Intentionally no generic DB/settings dump: no credential or payload fields.
     return {'schema': 1, 'generated_at': stamp, 'game': game, 'checks': checks, 'agents': agents,
+            'local_health': local_health.summaries(db, stamp), 'monitor': monitor,
             'patch_tasks': tasks, 'warnings': sum(c['state'] != 'ok' for c in checks)}
 
 
@@ -193,7 +218,7 @@ def journal(db, query):
     if level and level not in ('info', 'warn', 'alert', 'ok'):
         raise ValueError('Неизвестная важность события')
     # This journal is for defensive operations, not exploit/flag analytics.
-    kinds = ('sla', 'patch', 'service', 'settings', 'agent', 'login', 'finding', 'note', 'checklist')
+    kinds = ('sla', 'patch', 'incident', 'service', 'settings', 'agent', 'login', 'finding', 'note', 'checklist')
     if kind and kind not in kinds:
         raise ValueError('Неизвестный тип события')
     include_total = str(query.get('include_total') or '0')

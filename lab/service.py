@@ -4,6 +4,7 @@ Faults are local operator-controlled files, never unauthenticated network endpoi
 Records require a randomly generated capability; there is no listing endpoint.
 """
 import ast
+import contextlib
 import hashlib
 import hmac
 import json
@@ -38,8 +39,11 @@ class Service(ThreadingHTTPServer):
             con.execute('CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, capability TEXT, content TEXT, created REAL)')
         super().__init__(address, Handler)
 
+    @contextlib.contextmanager
     def connection(self):
-        return sqlite3.connect(self.data / 'records.db', timeout=5)
+        # A SQLite transaction context alone does not close the connection.
+        with contextlib.closing(sqlite3.connect(self.data / 'records.db', timeout=5)) as con, con:
+            yield con
 
     def mode(self):
         try:

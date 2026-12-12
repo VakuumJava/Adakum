@@ -3,6 +3,7 @@
 Конфигурация хранится в JSON-файле (по умолчанию ~/.adkit.json или путь из ADKIT_CONFIG):
 {"panel": "https://ad.vakuum.cc", "token": "...", "name": "vulnbox"}
 """
+import http.client
 import json
 import os
 import ssl
@@ -73,7 +74,11 @@ class Panel:
                         return payload
                     return json.loads(payload.decode('utf-8')) if payload else {}
             except urllib.error.HTTPError as exc:
-                text = exc.read(2000).decode('utf-8', 'replace')
+                with exc:
+                    try:
+                        text = exc.read(2000).decode('utf-8', 'replace')
+                    except (OSError, http.client.HTTPException):
+                        text = 'неполный ответ'
                 if exc.code in (400, 401, 403, 404, 409, 413):
                     try:
                         text = json.loads(text).get('error', text)
@@ -83,7 +88,12 @@ class Panel:
                 last = 'HTTP %d' % exc.code
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 last = str(getattr(exc, 'reason', exc))
-            time.sleep(1.5 * (attempt + 1))
+            except http.client.HTTPException:
+                # The panel may have committed the request before a truncated
+                # response. Let the caller reconcile its delivery journal.
+                raise PanelError('панель вернула неполный HTTP-ответ') from None
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
         raise PanelError('панель недоступна: %s' % last)
 
     def get(self, path, **kw):

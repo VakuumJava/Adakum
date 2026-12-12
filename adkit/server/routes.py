@@ -1,9 +1,10 @@
 """Маршруты панели: браузер (вход, CSRF), агенты вулнбокса и фермы (Bearer)."""
 import json
+import os
 import re
 import time
 
-from . import auth, logic, observability
+from . import auth, incident_response, local_health, logic, monitoring, observability, patch_review
 from .app import HTTPError, route
 from .db import now
 
@@ -130,6 +131,22 @@ def get_settings(h):
     return logic.settings(h.app.db, 'browser')
 
 
+@route('GET', '/api/monitor/checkers')
+def get_checkers(h):
+    value = h.app.db.meta('s.checker_ips', '')
+    return {'checker_ips': value, 'version': logic.sha(value)}
+
+
+@route('PATCH', '/api/monitor/checkers')
+def save_checkers(h):
+    data = h.body()
+    if not isinstance(data.get('version'), str):
+        raise ValueError('Обновите список чекеров.')
+    logic.update_settings(h.app.db, {'checker_ips': data.get('checker_ips')}, h.who, data['version'])
+    h.publish('settings')
+    return {'ok': True}
+
+
 @route('PATCH', '/api/settings')
 def patch_settings(h):
     changed = logic.update_settings(h.app.db, h.body(), h.who)
@@ -163,11 +180,13 @@ def sla_export(h):
 
 @route('GET', '/api/diagnostics')
 def diagnostics(h):
+    incident_response.retire_expired(h.app.db)
     return observability.diagnostics(h.app.db)
 
 
 @route('GET', '/api/diagnostics/export.json')
 def diagnostic_export(h):
+    incident_response.retire_expired(h.app.db)
     h.send(200, observability.diagnostics(h.app.db),
            headers={'Content-Disposition': 'attachment; filename="adkit-diagnostics.json"'})
 
@@ -195,7 +214,11 @@ def create_agent(h):
 
 @route('DELETE', r'/api/agents/(\d+)')
 def revoke_agent(h, aid):
-    h.app.db.run('UPDATE agents SET revoked=1 WHERE id=?', (int(aid),))
+    with h.app.db.write() as con:
+        con.execute('UPDATE agents SET revoked=1 WHERE id=?', (int(aid),))
+        con.execute('DELETE FROM incident_approvals WHERE incident_id IN '
+                    '(SELECT incident_id FROM incident_links WHERE agent_id=?)', (int(aid),))
+    incident_response.retire_expired(h.app.db)
     h.app.db.log(h.who, 'agent', 'токен агента #%s отозван' % aid, level='warn')
     return {'ok': True}
 
@@ -271,6 +294,11 @@ def update_service(h, sid):
         if key in fields:
             fields[key] = str(fields[key]).strip()[:500]
     with db.write() as con:
+        old = db.one('SELECT name,port,proto,path,container FROM services WHERE id=?', (int(sid),))
+        if not old:
+            raise KeyError('сервис не найден')
+        if any(k in fields and fields[k] != value for k, value in old.items()):
+            local_health.clear(con, int(sid), old['name'])
         con.execute('UPDATE services SET %s, updated=? WHERE id=?' % ', '.join('%s=?' % k for k in fields),
                     list(fields.values()) + [now(), int(sid)])
         if 'kind' in fields:
@@ -284,7 +312,13 @@ def update_service(h, sid):
 @route('DELETE', r'/api/services/(\d+)')
 def delete_service(h, sid):
     db = h.app.db
+    incident_response.retire_expired(db)
     with db.write() as con:
+        if patch_review.unfinished(db, int(sid)):
+            raise HTTPError(409, 'Завершите применение или восстановление патча перед удалением сервиса.')
+        name = db.value('SELECT name FROM services WHERE id=?', (int(sid),))
+        if name:
+            local_health.clear(con, int(sid), name)
         for table in ('checklist', 'findings', 'sources', 'notes', 'patches'):
             con.execute('DELETE FROM %s WHERE service_id=?' % table, (int(sid),))
         con.execute('DELETE FROM services WHERE id=?', (int(sid),))
@@ -479,17 +513,30 @@ def source_edit(h):
 
 @route('GET', '/api/patches')
 def patches(h):
-    return h.app.db.all('SELECT p.id, p.service_id, s.name AS service, p.finding_id, p.title, p.author, p.status, '
-                        'p.suspect, p.created, p.updated, p.applied_at FROM patches p JOIN services s ON s.id=p.service_id '
-                        'ORDER BY p.id DESC LIMIT 500')
+    db = h.app.db
+    incident_response.retire_expired(db)
+    rows = db.all('SELECT p.id, p.service_id, s.name AS service, p.finding_id, p.title, p.author, p.status, '
+                  'p.suspect, p.created, p.updated, p.applied_at, p.applied_round, s.forcad_task '
+                  'FROM patches p JOIN services s ON s.id=p.service_id ORDER BY p.id DESC LIMIT 500')
+    current = (db.game('round') or {}).get('round') or 0
+    armed = {row['patch_id']: row['expires'] for row in db.all(
+        'SELECT patch_id,expires FROM incident_approvals WHERE expires>?', (now(),))}
+    for row in rows:
+        row['watch'] = patch_review.watch(db, row, current)
+        row['armed_until'] = armed.get(row['id'])
+    if getattr(h, 'query', {}).get('with_policy') == '1':
+        return {'patches': rows, 'auto_revert': db.meta('s.auto_revert', '0') == '1'}
+    return rows
 
 
 @route('GET', r'/api/patches/(\d+)')
 def patch_one(h, pid):
-    row = h.app.db.one('SELECT p.*, s.name AS service FROM patches p JOIN services s ON s.id=p.service_id WHERE p.id=?',
-                       (int(pid),))
-    if not row:
-        raise KeyError('патч не найден')
+    db = h.app.db
+    incident_response.retire_expired(db)
+    row = patch_review.review(db, int(pid))
+    row['response'] = incident_response.choices(db, row)
+    row['watch'] = patch_review.watch(db, row, (db.game('round') or {}).get('round') or 0)
+    row['auto_revert'] = db.meta('s.auto_revert', '0') == '1'
     return row
 
 
@@ -504,17 +551,30 @@ def patch_create(h):
     return {'id': pid}
 
 
-@route('POST', r'/api/patches/(\d+)/(approve|revert|discard)')
+@route('POST', r'/api/patches/(\d+)/(approve|revert|discard|arm|disarm)')
 def patch_action(h, pid, action):
     db = h.app.db
     if action == 'approve':
-        logic.approve_patch(db, int(pid), h.who)
+        data = h.body()
+        review_id = data.get('review_id')
+        if os.environ.get('ADKIT_REQUIRE_PATCH_REVIEW') == '1' and not review_id:
+            raise ValueError('Откройте карточку патча и подтвердите проверку изменений.')
+        logic.approve_patch(db, int(pid), h.who, review_id, data.get('replace_approval'))
     elif action == 'revert':
-        logic.request_revert(db, int(pid), h.who)
+        logic.request_revert(db, int(pid), h.who, h.body().get('target_id'))
+    elif action == 'arm':
+        incident_response.arm(db, int(pid), h.who, h.body())
+    elif action == 'disarm':
+        incident_response.cancel(db, int(pid), h.who, h.body().get('approval_id'))
     else:
-        db.run("UPDATE patches SET status='discarded', updated=? WHERE id=? AND status IN ('draft','failed','reverted')",
-               (now(), int(pid)))
-        db.log(h.who, 'patch', 'патч #%s отброшен' % pid, ref='patch:%s' % pid)
+        with db.write() as con:
+            changed = con.execute("UPDATE patches SET status='discarded', updated=? WHERE id=? AND "
+                                  "(status IN ('draft','reverted') OR (status='failed' AND applied_at IS NULL))",
+                                  (now(), int(pid)))
+            if not changed.rowcount:
+                raise ValueError('Патч в этом состоянии нельзя отбросить.')
+            con.execute('DELETE FROM incident_approvals WHERE patch_id=?', (int(pid),))
+            db.log(h.who, 'patch', 'патч #%s отброшен' % pid, ref='patch:%s' % pid, con=con)
     h.publish('patches')
     return {'ok': True}
 
@@ -529,16 +589,21 @@ def attacks(h):
     if h.query.get('service'):
         sql += ' AND service=?'
         args.append(h.query['service'])
-    return h.app.db.all(sql + ' ORDER BY last_ts DESC LIMIT 1000', args)
+    rows = h.app.db.all(sql + ' ORDER BY last_ts DESC LIMIT 1000', args)
+    if h.query.get('with_monitor') == '1':
+        return {'items': rows, 'monitor': monitoring.summary(h.app.db)}
+    return rows
 
 
 @route('GET', r'/api/attacks/(\d+)')
 def attack(h, aid):
+    incident_response.retire_expired(h.app.db)
     row = h.app.db.one('SELECT * FROM attacks WHERE id=?', (int(aid),))
     if not row:
         raise KeyError('атака не найдена')
     row['sample'] = json.loads(row['sample'] or '{}')
     row['sources'] = json.loads(row['sources'] or '{}')
+    row['incident'] = incident_response.details(h.app.db, int(aid))
     return row
 
 
@@ -552,8 +617,11 @@ def update_attack(h, aid):
     row = db.one('SELECT status, note, summary FROM attacks WHERE id=?', (int(aid),))
     if not row:
         raise KeyError('атака не найдена')
-    db.run('UPDATE attacks SET status=?, note=? WHERE id=?',
-           (status or row['status'], str(data.get('note', row['note']))[:2000], int(aid)))
+    with db.write() as con:
+        con.execute('UPDATE attacks SET status=?, note=? WHERE id=?',
+                    (status or row['status'], str(data.get('note', row['note']))[:2000], int(aid)))
+        if status in ('patched', 'ignored'):
+            incident_response.invalidate(db, con, h.who, 'Событие #%s закрыто.' % aid, int(aid))
     if status and status != row['status']:
         db.log(h.who, 'attack', 'атака «%s» → %s' % (row['summary'][:100], status), ref='attack:%s' % aid)
     h.publish('attacks')
@@ -606,34 +674,60 @@ def agent_sources(h):
 
 @route('POST', '/agent/health', 'vulnbox')
 def agent_health(h):
-    db = h.app.db
-    with db.write() as con:
-        for item in (h.body().get('services') or [])[:500]:
-            con.execute('INSERT INTO health(service, ok, detail, latency, ts) VALUES(?, ?, ?, ?, ?) '
-                        'ON CONFLICT(service) DO UPDATE SET ok=excluded.ok, detail=excluded.detail, '
-                        'latency=excluded.latency, ts=excluded.ts',
-                        (str(item.get('name', ''))[:80], 1 if item.get('ok') else 0, str(item.get('detail', ''))[:300],
-                         float(item.get('latency') or 0), now()))
-    h.publish('health')
-    return {'ok': True}
+    result = local_health.record(h.app.db, h.agent, h.body())
+    if result['accepted']:
+        h.publish('health')
+    return result
+
+
+@route('POST', '/agent/monitor', 'vulnbox')
+def agent_monitor(h):
+    result = monitoring.heartbeat(h.app.db, h.agent, h.body())
+    if result['changed']:
+        h.publish('monitor')
+    return result
 
 
 @route('POST', '/agent/attacks', 'vulnbox')
 def agent_attacks(h):
-    result = logic.upsert_attacks(h.app.db, h.body().get('events') or [], h.agent['name'])
-    h.publish('attacks')
-    h.publish('overview')
+    data = h.body()
+    result = logic.upsert_attacks(h.app.db, data.get('events'), h.agent['name'], agent_id=h.agent['id'],
+                                  batch=data.get('batch'), live=data.get('live', False))
+    if result['accepted']:
+        h.publish('attacks')
+        h.publish('overview')
+    if result['triggered']:
+        h.publish('patches')
     return result
 
 
 @route('GET', '/agent/services-list', 'vulnbox')
 def agent_services_list(h):
-    return h.app.db.all('SELECT name, port, proto, kind, path FROM services ORDER BY name')
+    rows = h.app.db.all('SELECT id,created,name,port,proto,kind,path,container FROM services ORDER BY name')
+    return [dict({key: row[key] for key in ('name', 'port', 'proto', 'kind', 'path')},
+                 revision=local_health.revision(row)) for row in rows]
 
 
 @route('GET', '/agent/tasks', 'vulnbox')
 def agent_tasks(h):
-    return h.app.db.all("SELECT id, kind, payload FROM tasks WHERE status='pending' ORDER BY id LIMIT 20")
+    incident_response.retire_expired(h.app.db)
+    query = getattr(h, 'query', {})
+    resume = query.get('resume') == '1'
+    jobs = patch_review.jobs(h.app.db, h.agent['id'], resume)
+    # A terminal POST may have committed even if all replies were lost. Include
+    # only requested confirmations for this agent, outside the 20-job limit.
+    if resume and query.get('receipts'):
+        receipts = query['receipts'].split(',')
+        if len(receipts) > 50 or not all(re.fullmatch('[0-9a-f]{32}', value) for value in receipts):
+            raise ValueError('неверный список подтверждений')
+        jobs += h.app.db.all(
+            "SELECT j.delivery,t.status,1 AS acknowledged,j.claim='' AS unclaimed "
+            "FROM patch_jobs j JOIN tasks t ON t.id=j.task_id "
+            "WHERE t.target='vulnbox' AND t.agent_id=? AND t.status IN ('done','failed') "
+            "AND (j.claim<>'' OR (t.status='failed' AND EXISTS "
+            "(SELECT 1 FROM incident_jobs i WHERE i.task_id=t.id))) "
+            "AND j.delivery IN (%s)" % ','.join('?' for _ in receipts), (h.agent['id'], *receipts))
+    return jobs
 
 
 @route('POST', r'/agent/tasks/(\d+)', 'vulnbox')
@@ -642,14 +736,21 @@ def agent_task_result(h, tid):
     status = str(data.get('status', 'failed'))
     if status not in ('running', 'done', 'failed'):
         raise ValueError('статус: running, done или failed')
-    logic.task_result(h.app.db, h.agent, int(tid), status, str(data.get('result', '')))
+    try:
+        logic.task_result(h.app.db, h.agent, int(tid), status, str(data.get('result', '')),
+                          data.get('claim', ''), data.get('delivery'), data.get('finished_at'),
+                          data.get('needs_recovery', False))
+    except logic.TaskConflict as exc:
+        raise HTTPError(409, str(exc)) from exc
     h.publish('patches')
-    return {'ok': True}
+    return {'ok': True, 'server_time': now()}
 
 
 @route('POST', '/agent/game', 'agent')
 def agent_game(h):
-    result = logic.apply_game(h.app.db, h.body(), source='farm')
+    result = logic.apply_game(h.app.db, h.body(), source=h.agent['kind'])
+    if result.get('ignored'):
+        return result
     h.publish('game')
     h.publish('overview')
     return result

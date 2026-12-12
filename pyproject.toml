@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "adkit"
 version = "1.0"
@@ -14,3 +18,4 @@ include = ["adkit*"]
 
 [tool.setuptools.package-data]
 "adkit.agent" = ["tool_rules/*.yml"]
+"adkit.server" = ["static/*"]

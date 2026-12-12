@@ -209,13 +209,62 @@ class ObservabilityHTTPTests(unittest.TestCase):
                      '/api/diagnostics/export.json', '/api/journal']:
             with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as error:
                 self.request(path, False)
+            error.exception.close()
             self.assertEqual(error.exception.code, 401)
 
     def test_invalid_input_is_400_not_500(self):
         for path in ['/api/sla/report?window=no', '/api/sla/export.csv?window=999999', '/api/journal?before=-1']:
             with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as error:
                 self.request(path)
+            error.exception.close()
             self.assertEqual(error.exception.code, 400)
+
+    def test_legacy_optional_settings_do_not_break_panel_http(self):
+        logic.service_id(self.db, 'notes')
+        for old, disabled in [('', True), ('30.0', False)]:
+            self.db.set_meta('s.farm_timeout', old)
+            if disabled:
+                self.db.set_meta('s.farm_enabled', '0')
+            else:
+                self.db.run("DELETE FROM meta WHERE key='s.farm_enabled'")
+            for path in ['/api/overview', '/api/diagnostics', '/api/diagnostics/export.json', '/api/sla/report']:
+                with self.subTest(old=old, path=path), self.request(path) as response:
+                    self.assertEqual(response.status, 200)
+                    data = json.load(response)
+                    self.assertIn('checks' if 'diagnostics' in path else 'services', data)
+
+    def test_defensive_agent_reports_reach_dashboard_and_exports(self):
+        logic.service_id(self.db, 'notes')
+        self.db.set_meta('s.our_name', 'Own')
+        self.db.set_meta('s.farm_enabled', '0')
+        self.db.set_meta('s.farm_timeout', '')
+        token = auth.create_agent(self.db, 'local-check', 'vulnbox')
+
+        def report(number, code):
+            data = {'scoreboard': {'teams': [{'id': 1, 'name': 'Own'}],
+                                   'tasks': [{'id': 1, 'name': 'notes'}],
+                                   'state': {'round': number, 'team_tasks': [
+                                       {'team_id': 1, 'task_id': 1, 'status': code}]}}}
+            req = urllib.request.Request(self.url + '/agent/game', data=json.dumps(data).encode(),
+                                         headers={'Authorization': 'Bearer ' + token,
+                                                  'Content-Type': 'application/json'})
+            with self.opener.open(req, timeout=3) as response:
+                return json.load(response)
+
+        self.assertEqual(report(10, 101)['round'], 10)
+        self.assertEqual(report(11, 104)['round'], 11)
+        self.assertTrue(report(1, 101)['ignored'])
+        with self.request('/api/overview') as response:
+            overview = json.load(response)
+            self.assertEqual(overview['round']['source'], 'vulnbox')
+            self.assertEqual(overview['services'][0]['sla']['current'], 104)
+        with self.request('/api/sla/report?window=2') as response:
+            summary = json.load(response)
+            self.assertEqual(summary['end'], 11)
+            self.assertEqual(summary['services'][0]['availability'], 50)
+        with self.request('/api/sla/export.csv?window=2') as response:
+            records = list(csv.reader(io.StringIO(response.read().decode('utf-8-sig'))))
+            self.assertEqual([row[3] for row in records[1:]], ['UP', 'DOWN'])
 
     def test_download_headers_and_json_allowlist(self):
         self.db.set_meta('s.team_token', 'private-team-token')

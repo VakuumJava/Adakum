@@ -1,16 +1,20 @@
 """Супервизор вулнбокса: одной командой держит все петли — патчи, SLA, здоровье, захват трафика.
 
-Каждая петля в своём потоке, падает — перезапускается. Ничего из проекта не выполняет:
-скан читает файлы, патчи применяет `patch`, трафик — только читает pcap.
+Каждая петля в своём потоке. Команды проверки патчей задаёт локальная политика.
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
+from pathlib import Path
+import signal
 import socket
 import subprocess
 import threading
 import time
-import urllib.request
+import uuid
 
 from ..common import panel as P
+from . import patching, readiness
+from .monitor import Monitor, ReportBuffer
 
 
 def _log(msg):
@@ -21,40 +25,91 @@ def check_service(port, proto='http', host='127.0.0.1', timeout=3.0):
     """Локальная проверка живости: (ok, detail, latency_ms)."""
     start = time.monotonic()
     try:
+        if proto not in ('http', 'tcp') or isinstance(port, bool) or not 1 <= int(port) <= 65535:
+            raise ValueError('неверный протокол или порт сервиса')
         with socket.create_connection((host, int(port)), timeout=timeout) as sock:
             if proto == 'http':
                 sock.sendall(b'GET / HTTP/1.0\r\nHost: %s\r\n\r\n' % host.encode())
-                sock.settimeout(timeout)
-                data = sock.recv(64)
-                first = data.split(b'\r\n', 1)[0]
+                data = bytearray()
+                while b'\n' not in data and len(data) < 4096:
+                    remaining = timeout - (time.monotonic() - start)
+                    if remaining <= 0:
+                        raise TimeoutError('истекло время ожидания HTTP-ответа')
+                    sock.settimeout(remaining)
+                    chunk = sock.recv(4096 - len(data))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                first, newline, _ = bytes(data).partition(b'\n')
+                first = first.rstrip(b'\r')
                 parts = first.split()
-                valid = len(parts) >= 2 and parts[0].startswith(b'HTTP/') and parts[1].isdigit()
+                valid = (bool(newline) and len(parts) >= 2 and parts[0] in (b'HTTP/1.0', b'HTTP/1.1')
+                         and len(parts[1]) == 3 and parts[1].isdigit())
                 ok = valid and 200 <= int(parts[1]) < 400
-                detail = first.decode('latin-1', 'replace') if valid else 'нет HTTP-ответа'
+                detail = 'HTTP %d' % int(parts[1]) if valid else 'нет HTTP-ответа'
             else:
                 ok, detail = True, 'порт открыт'
-    except OSError as exc:
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
         return False, str(exc), round((time.monotonic() - start) * 1000, 1)
     return ok, detail, round((time.monotonic() - start) * 1000, 1)
 
 
+def _local_health(service, config, stop):
+    if stop.is_set():
+        return None
+    profile = {}
+    try:
+        if config is None:
+            raise ValueError('политика не прочитана')
+        if service.get('path'):
+            profile = patching.policy(Path(service['path']).resolve(), service['name'], config)
+        kind = patching.profile_kind(profile)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        kind = 'error'
+    rule = profile.get('health', {})
+    if rule.get('monitor'):
+        start = time.monotonic()
+        try:
+            detail = readiness.probe(rule)
+            ok = True
+        except readiness.CheckError as exc:
+            detail, ok = str(exc), False
+        latency = round((time.monotonic() - start) * 1000, 1)
+    elif service.get('port'):
+        ok, detail, latency = check_service(service['port'], service.get('proto', 'http'))
+    else:
+        return None
+    sample = {'name': service['name'], 'ok': ok, 'detail': detail, 'latency': latency, 'patch_checks': kind}
+    if 'revision' in service:
+        sample['revision'] = service['revision']
+    return sample
+
+
+def health_report(services, stop):
+    """Take one policy snapshot, then probe only the registered services."""
+    try:
+        config = patching.read_policy()
+    except (OSError, ValueError, RuntimeError):
+        config = None
+    targets = [s for s in services if isinstance(s, dict) and isinstance(s.get('name'), str) and s['name']]
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix='health') as pool:
+        results = pool.map(lambda svc: _local_health(svc, config, stop), targets)
+        return [r for r in results if r is not None]
+
+
 def health_loop(panel, interval, stop):
     while not stop.is_set():
+        started = time.monotonic()
         try:
-            services = _services(panel)
-            report = []
-            for svc in services:
-                if not svc.get('port'):
-                    continue
-                ok, detail, latency = check_service(svc['port'], svc.get('proto', 'http'))
-                report.append({'name': svc['name'], 'ok': ok, 'detail': detail, 'latency': latency})
+            report = health_report(panel.get('/agent/services-list'), stop)
             if report:
-                panel.post('/agent/health', {'services': report})
+                for offset in range(0, len(report), 500):
+                    panel.post('/agent/health', {'batch': uuid.uuid4().hex, 'services': report[offset:offset + 500]})
                 down = [r['name'] for r in report if not r['ok']]
                 _log('здоровье: %d сервисов, лежат: %s' % (len(report), ', '.join(down) or 'нет'))
         except P.PanelError as exc:
             _log('здоровье: %s' % exc)
-        stop.wait(interval)
+        stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
 def _services(panel):
@@ -65,25 +120,11 @@ def _services(panel):
 
 
 def sync_loop(panel, interval, stop):
-    from . import cli
+    from .delivery import sync_once
     while not stop.is_set():
         try:
-            for task in panel.get('/agent/tasks'):
-                import json
-                payload = json.loads(task.get('payload') or '{}')
-                panel.post('/agent/tasks/%d' % task['id'], {'status': 'running'})
-                try:
-                    if task['kind'] == 'apply_patch':
-                        status, text = cli.apply_patch(payload)
-                    elif task['kind'] == 'revert_patch':
-                        status, text = cli.revert_patch(payload)
-                    else:
-                        status, text = 'failed', 'неизвестная задача'
-                except Exception as exc:
-                    status, text = 'failed', '%s: %s' % (type(exc).__name__, exc)
-                panel.post('/agent/tasks/%d' % task['id'], {'status': status, 'result': text})
-                _log('задача #%d %s: %s' % (task['id'], task['kind'], status))
-        except Exception as exc:
+            sync_once(panel, _log, stop)
+        except P.PanelError as exc:
             _log('патчи: %s' % exc)
         stop.wait(interval)
 
@@ -99,9 +140,11 @@ def game_loop(panel, forcad_url, interval, stop):
         stop.wait(interval)
 
 
-def capture_loop(panel, iface, ports, rotate, stop, workdir=None):
+def capture_loop(panel, iface, ports, rotate, stop, workdir=None, monitor=None):
     """tcpdump с ротацией по времени; завершённые файлы разбираем и шлём как атаки, потом удаляем."""
     from . import traffic
+    monitor = monitor or Monitor(True, rotate)
+    buffer = ReportBuffer(monitor)
     workdir = workdir or '/tmp/adkit-cap'
     os.makedirs(workdir, exist_ok=True)
     pattern = os.path.join(workdir, 'cap-%Y%m%d-%H%M%S.pcap')
@@ -110,35 +153,47 @@ def capture_loop(panel, iface, ports, rotate, stop, workdir=None):
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as exc:
+        monitor.update('unavailable')
         _log('tcpdump не запущен: %s (нужен root/CAP_NET_RAW)' % exc)
         return
+    monitor.update('waiting')
     port_map = {p: 'port-%d' % p for p in ports}
     try:
         while not stop.is_set():
-            stop.wait(min(rotate, 15))
+            if stop.wait(min(rotate, 15)):
+                break
+            if proc.poll() is not None:
+                monitor.update('stopped')
+                stop.wait()
+                break
+            monitor.update()
+            if buffer.size and buffer.flush(panel):
+                monitor.update('waiting')
             now = time.time()
             for name in sorted(os.listdir(workdir)):
                 path = os.path.join(workdir, name)
                 if not name.endswith('.pcap') or now - os.path.getmtime(path) < 3:
                     continue
                 try:
-                    events = traffic.analyze_pcap(path, service_ports=port_map or None)
-                    if events:
-                        result = panel.post('/agent/attacks', {'events': events})
-                        _log('трафик %s: событий %d, новых групп %d' % (name, len(events), result.get('new', 0)))
-                except (P.PanelError, OSError, ValueError) as exc:
-                    _log('разбор %s: %s' % (name, exc))
+                    if buffer.add(traffic.analyze_pcap(path, service_ports=port_map or None), panel=panel):
+                        monitor.update('active')
+                except Exception as exc:
+                    monitor.update('processing_error')
+                    _log('ошибка обработки событий (%s)' % type(exc).__name__)
                 finally:
                     try:
                         os.remove(path)
                     except OSError:
                         pass
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        monitor.update('stopped')
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def _guard_loop(target, args, stop):
@@ -153,25 +208,40 @@ def _guard_loop(target, args, stop):
 
 
 def run(forcad_url=None, iface=None, ports=(), rotate=30, sync_interval=15, health_interval=20, game_interval=20):
+    if min(health_interval, sync_interval, game_interval) < 1:
+        raise ValueError('интервал опроса должен быть положительным')
+    if iface and rotate < 1:
+        raise ValueError('интервал обновления мониторинга должен быть положительным')
     panel = P.Panel()
     panel.post('/agent/hello', {'role': 'supervisor', 'host': os.uname().nodename})
     stop = threading.Event()
-    loops = [(sync_loop, (panel, sync_interval, stop)), (health_loop, (panel, health_interval, stop))]
+    monitor = Monitor(bool(iface), rotate)
+    loops = [(sync_loop, (panel, sync_interval, stop)), (health_loop, (panel, health_interval, stop)),
+             (monitor.run, (panel, stop, _log))]
     if forcad_url:
         loops.append((game_loop, (panel, forcad_url, game_interval, stop)))
     if iface:
-        loops.append((capture_loop, (panel, iface, ports, rotate, stop)))
+        loops.append((capture_loop, (panel, iface, ports, rotate, stop, None, monitor)))
     threads = [threading.Thread(target=_guard_loop, args=(target, args, stop), daemon=True)
                for target, args in loops]
-    for t in threads:
-        t.start()
-    _log('супервизор запущен: петель %d (патчи, здоровье%s%s). Ctrl+C — стоп.'
-         % (len(threads), ', ForcAD' if forcad_url else '', ', трафик' if iface else ''))
+    # Service managers normally request shutdown via SIGTERM. Let a claimed
+    # patch finish its checks or rollback just as on an interactive stop.
+    on_main = threading.current_thread() is threading.main_thread()
+    if on_main:
+        old_handler = signal.signal(signal.SIGTERM, lambda *_: stop.set())
     try:
-        while True:
-            time.sleep(1)
+        for t in threads:
+            t.start()
+        _log('супервизор запущен: петель %d (патчи, здоровье%s%s). Ctrl+C — стоп.'
+             % (len(threads), ', ForcAD' if forcad_url else '', ', трафик' if iface else ''))
+        stop.wait()
     except KeyboardInterrupt:
-        _log('останавливаюсь…')
         stop.set()
-        time.sleep(1)
+    finally:
+        stop.set()
+        _log('останавливаюсь…')
+        if threads[0].is_alive():
+            threads[0].join()
+        if on_main:
+            signal.signal(signal.SIGTERM, old_handler)
     return 0

@@ -30,9 +30,35 @@ def py_yaml_safe(line, lines, idx, text):
 
 
 def py_debug_off(line, lines, idx, text):
-    new = re.sub(r'(\bdebug\s*=\s*)True\b', r'\1False', line)
-    new = re.sub(r'^(\s*DEBUG\s*=\s*)True\b', r'\1False', new)
-    return new if new != line else None
+    """Only replace a literal in the selected assignment or call argument."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    positions = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign):
+            target = node.target
+        elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == 'debug' and kw.lineno == idx + 1:
+                    positions.append(kw.value)
+            continue
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id in ('DEBUG', 'debug') and target.lineno == idx + 1:
+            positions.append(node.value)
+    literals = [v for v in positions if isinstance(v, ast.Constant) and v.value is True and v.lineno == idx + 1]
+    if len(literals) != 1:
+        return None
+    # Python reports UTF-8 byte offsets, even when the source includes Cyrillic.
+    start, end = literals[0].col_offset, literals[0].end_col_offset
+    raw = line.encode('utf-8')
+    if raw[start:end] != b'True':
+        return None
+    return (raw[:start] + b'False' + raw[end:]).decode('utf-8')
 
 
 def py_jinja_safe(line, lines, idx, text):
